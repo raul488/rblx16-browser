@@ -193,6 +193,9 @@ details.panel .body{ padding:2px 14px 13px; border-top:1px solid #dde5ee; }
 #catalog .side a:hover{ background:#cfd9e4; }
 #catalog .side a.sel{ background:var(--accent); color:#fff; }
 #catalog .side select{ margin:2px 12px 0; width:162px; font-size:12px; padding:2px; font-family:inherit; }
+#catalog .custom{ margin:4px 12px 12px; display:flex; flex-direction:column; gap:4px; }
+#catalog .custom select, #catalog .custom input{ margin:0; width:100%; box-sizing:border-box; font-size:12px; padding:3px 4px; font-family:inherit; }
+#catalog .custom p{ margin:0; font-size:11px; color:#4c5c6d; }
 #catalog .colours{ margin:4px 12px 0; }
 #catalog .parts{ display:grid; grid-template-columns:repeat(auto-fit,minmax(72px,1fr)); gap:4px; }
 #catalog .partBtn{ display:flex; align-items:center; gap:5px; min-width:0; padding:3px 5px;
@@ -417,6 +420,14 @@ details.panel .body{ padding:2px 14px 13px; border-top:1px solid #dde5ee; }
       <select id="catCreator"><option value="">All creators</option></select>
       <h2>Body colours</h2>
       <div class="colours" id="catColours"></div>
+      <h2>Custom clothing</h2>
+      <form class="custom" id="catCustom">
+        <select id="catCustomType"><option value="shirt">Shirt</option><option value="pants">Pants</option><option value="tshirt">T-Shirt</option></select>
+        <input id="catCustomId" placeholder="Asset ID or catalog link" spellcheck="false" autocomplete="off">
+        <button type="submit" class="btn">Wear</button>
+        <p>Any classic clothing id, old or new. Lasts until you reload the page. Newer ids need the asset cookie.</p>
+        <p id="catCustomNote" aria-live="polite"></p>
+      </form>
     </div>
     <div class="main">
       <div class="wornbar" id="catWornBar"></div>

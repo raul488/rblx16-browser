@@ -289,12 +289,19 @@
       if (!listing.ok) return null;
       const parts = (await listing.json()).parts;
       if (!Array.isArray(parts) || !parts.length) return null;
-      const buffers = await Promise.all(parts.map(async (part) => {
+      // Keep the parts as Blobs, not ArrayBuffers: the browser can back them
+      // with disk, so a phone does not hold the whole 110 MB pack in JS heap
+      // next to the engine's own memory. Show progress so a slow connection
+      // does not look like a hang.
+      let done = 0;
+      const blobs = await Promise.all(parts.map(async (part) => {
         const response = await fetch(part);
         if (!response.ok) throw new Error("missing " + part);
-        return response.arrayBuffer();
+        const blob = await response.blob();
+        setStatus("Downloading the 2016 engine data (" + (++done) + "/" + parts.length + ")…");
+        return blob;
       }));
-      return URL.createObjectURL(new Blob(buffers));
+      return URL.createObjectURL(new Blob(blobs));
     } catch (e) {
       console.warn("[rbx2016] using the single data package:", e.message);
       return null;
@@ -335,6 +342,7 @@
           },
           preRun: [() => console.log("[rbx2016] preRun")],
           onRuntimeInitialized: () => console.log("[rbx2016] runtime initialized"),
+          setStatus: (t) => { if (t) setStatus("Starting the 2016 engine… " + t); },
           print: (t) => console.log("[rbx2016]", t),
           printErr: (t) => console.warn("[rbx2016]", t),
         });
@@ -420,20 +428,28 @@
           const response = await fetch("asset-proxy.json", { cache: "no-store" });
           if (response.ok) {
             const proxy = (await response.json()).base;
-            if (proxy) mod.ccall("rblx_set_asset_proxy", null, ["string"], [proxy]);
+            if (proxy) {
+              assetProxyBase = proxy;
+              mod.ccall("rblx_set_asset_proxy", null, ["string"], [proxy]);
+            }
           }
         } catch (_) {}
       }
       // Hand the worn catalog items to the engine; it applies them when the
       // local character spawns.
       try {
-        mod.ccall("rblx_set_avatar", null, ["string"], [avatarSpec()]);
+        mod.ccall("rblx_set_avatar", null, ["string"], [avatarSpec(await resolveCustomClothing())]);
       } catch (_) {}
       if (typeof mod._rblx_has_view === "function" && mod.ccall("rblx_has_view", "number", [], [])) {
         const frame = () => {
           if (!playing) return;
           if (canvas.__flushMouse) canvas.__flushMouse();
+          const t0 = performance.now();
           try { mod.ccall("rblx_frame", null, [], []); } catch (e) { console.warn(e); }
+          // Smoothed main-thread cost of one engine frame, read from the console
+          // when comparing builds: window.__rblxFrameMs.
+          window.__rblxFrameMs = (window.__rblxFrameMs || 0) * 0.9 + (performance.now() - t0) * 0.1;
+          if (canvas.__syncMouseLock) canvas.__syncMouseLock();
           if (screenshotPending) {
             screenshotPending = false;
             captureCanvas();
@@ -535,6 +551,9 @@
     let lockRequested = false;
     let lockTime = 0;
     let skipLockedMove = false;
+    // Engine MouseBehavior.LockCenter (first person, shift lock, guns): the
+    // cursor sits at the screen centre and mouse movement only turns the camera.
+    let lockCenter = false;
     const lockedPos = { x: 0, y: 0 };
     const heldKeys = new Map();   // key -> { code, ch }
     const heldButtons = new Set();
@@ -549,6 +568,32 @@
       pending.dx = 0; pending.dy = 0; pending.has = false;
     };
     canvas.__flushMouse = flushMouse;
+    const centerPos = () => [canvas.width >> 1, canvas.height >> 1];
+    const requestLock = () => {
+      if (lockRequested || document.pointerLockElement === canvas) return;
+      lockRequested = true;
+      setTimeout(() => { lockRequested = false; }, 1000);
+      try {
+        const req = canvas.requestPointerLock();
+        if (req && req.catch) req.catch(() => { lockRequested = false; });
+      } catch (_) {
+        lockRequested = false;
+      }
+    };
+    canvas.__syncMouseLock = () => {
+      let want = false;
+      try { want = !!mod.ccall("rblx_mouse_lock_center", "number", [], []); } catch (_) {}
+      if (want === lockCenter) return;
+      lockCenter = want;
+      if (want) {
+        // Browsers only grant pointer lock on a click/key; those handlers retry.
+        const c = centerPos();
+        lockedPos.x = c[0]; lockedPos.y = c[1];
+        pending.x = c[0]; pending.y = c[1]; pending.has = true;
+      } else if (!rightDown && document.pointerLockElement === canvas) {
+        document.exitPointerLock();
+      }
+    };
 
     const activeTouches = new Map();
     const releaseAll = () => {
@@ -656,7 +701,10 @@
         dy = 0;
       }
       let x = p[0], y = p[1];
-      if (locked) {
+      if (lockCenter) {
+        [x, y] = centerPos();
+        lockedPos.x = x; lockedPos.y = y;
+      } else if (locked) {
         lockedPos.x = clamp(lockedPos.x + dx, 0, canvas.width - 1);
         lockedPos.y = clamp(lockedPos.y + dy, 0, canvas.height - 1);
         x = lockedPos.x; y = lockedPos.y;
@@ -667,8 +715,9 @@
     });
     canvas.addEventListener("mousedown", (e) => {
       if (!playing) return;
-      const p = toCanvas(e);
+      const p = lockCenter ? centerPos() : toCanvas(e);
       heldButtons.add(e.button);
+      if (lockCenter) requestLock();
       // Deliver any coalesced motion from before the click before starting a
       // drag. UserInputService processes button-down before queued movement in
       // the same frame, so zero the delta for the camera button: otherwise the
@@ -679,7 +728,7 @@
         pending.dy = 0;
       }
       flushMouse();
-      if (e.button === 2) {
+      if (e.button === 2 && !lockCenter) {
         rightDown = true;
         lockedPos.x = p[0]; lockedPos.y = p[1];
         lockRequested = document.pointerLockElement !== canvas;
@@ -697,25 +746,28 @@
     });
     window.addEventListener("mouseup", (e) => {
       if (!playing) return;
-      const p = locked ? [lockedPos.x, lockedPos.y] : toCanvas(e);
+      const p = lockCenter ? centerPos() : locked ? [lockedPos.x, lockedPos.y] : toCanvas(e);
       heldButtons.delete(e.button);
       if (e.button === 2) {
         rightDown = false;
-        lockRequested = false;
-        if (document.pointerLockElement === canvas) document.exitPointerLock();
+        if (!lockCenter) {
+          lockRequested = false;
+          if (document.pointerLockElement === canvas) document.exitPointerLock();
+        }
       }
       ccall("rblx_mouse_button", [e.button, p[0], p[1], 0]);
     });
     canvas.addEventListener("wheel", (e) => {
       if (!playing) return;
       e.preventDefault();
-      const p = toCanvas(e);
+      const p = lockCenter ? centerPos() : toCanvas(e);
       ccall("rblx_mouse_wheel", [p[0], p[1], e.deltaY < 0 ? 1 : -1]);
     }, { passive: false });
     window.addEventListener("keydown", (e) => {
       if (!playing) return;
       const k = e.key.toLowerCase();
       if ([" ","arrowup","arrowdown","arrowleft","arrowright","tab","f11","f12","printscreen"].includes(k)) e.preventDefault();
+      if (lockCenter) requestLock();
       if (keysDown.has(k)) return;
       keysDown.add(k);
       const code = engineKeyCode(e);
@@ -961,6 +1013,24 @@
     { n: 107, hex: "#008f9c", name: "Bright bluish green" },
     { n: 2, hex: "#a1a5a2", name: "Grey" },
     { n: 226, hex: "#fdea8d", name: "Cool yellow" },
+    { n: 208, hex: "#e5e4df", name: "Light stone grey" },
+    { n: 26, hex: "#1b2a35", name: "Black" },
+    { n: 125, hex: "#eab892", name: "Light orange" },
+    { n: 105, hex: "#e29b40", name: "Br. yellowish orange" },
+    { n: 38, hex: "#a05f35", name: "Dark orange" },
+    { n: 216, hex: "#8f4c2a", name: "Rust" },
+    { n: 25, hex: "#624732", name: "Earth orange" },
+    { n: 153, hex: "#957977", name: "Sand red" },
+    { n: 222, hex: "#e4adc8", name: "Light purple" },
+    { n: 104, hex: "#6b327c", name: "Bright violet" },
+    { n: 124, hex: "#923978", name: "Bright reddish violet" },
+    { n: 136, hex: "#877c90", name: "Sand violet" },
+    { n: 45, hex: "#b4d2e4", name: "Light blue" },
+    { n: 135, hex: "#74869d", name: "Sand blue" },
+    { n: 151, hex: "#789082", name: "Sand green" },
+    { n: 29, hex: "#a1c48c", name: "Medium green" },
+    { n: 141, hex: "#27462d", name: "Earth green" },
+    { n: 27, hex: "#6d6e6c", name: "Dark grey" },
   ];
   const catalogPage = $("catalog");
   const catGrid = $("catGrid");
@@ -974,6 +1044,12 @@
   let catalogDirty = true;
   let catalogPageNo = 0;
   let avatar = loadAvatar();
+  // Custom clothing ids typed into the catalog. Deliberately not saved: they
+  // last until the page reloads.
+  const CUSTOM_KINDS = { shirt: "Shirt", pants: "Pants", tshirt: "T-Shirt" };
+  const customClothing = { shirt: 0, pants: 0, tshirt: 0 };
+  const customImages = { shirt: null, pants: null, tshirt: null };
+  let assetProxyBase = "";
 
   function loadAvatar() {
     let saved = {};
@@ -1028,14 +1104,71 @@
 
   // The engine applies this list to the local character: one item per clothing
   // slot, any number of hats, plus the six BodyColors values.
-  function avatarSpec() {
+  // `images` maps a custom kind to its resolved template image id.
+  function avatarSpec(images = {}) {
     const parts = [];
     for (const kind of ["head", "shirt", "pants", "tshirt", "face"]) {
-      if (avatar[kind]) parts.push(kind + ":" + avatar[kind]);
+      if (customClothing[kind]) parts.push("c" + kind + ":" + (images[kind] || customClothing[kind]));
+      else if (avatar[kind]) parts.push(kind + ":" + avatar[kind]);
     }
     for (const id of avatar.accessories) parts.push("acc:" + id);
     parts.push("body:" + avatar.body.join(","));
     return parts.join(";");
+  }
+
+  // A Shirt/Pants/T-Shirt asset is a small XML pointing at the template image
+  // (`asset/?id=N` in older uploads, `rbxassetid://N` in newer ones; ids can
+  // pass 2^32). A raw image id is used as is. Returns { image } or { error }.
+  async function lookupTemplate(id) {
+    // Same URL choice play() makes: same-origin when serve.py or the service
+    // worker answers /asset, otherwise the Worker from asset-proxy.json.
+    if (!assetProxyBase && !window.__rblxLocalServer &&
+        !(navigator.serviceWorker && navigator.serviceWorker.controller)) {
+      try {
+        const config = await fetch("asset-proxy.json", { cache: "no-store" });
+        if (config.ok) assetProxyBase = (await config.json()).base || "";
+      } catch (_) {}
+    }
+    const base = assetProxyBase ? assetProxyBase.replace(/\/+$/, "") + "/asset/?id=" : "asset/?id=";
+    let response;
+    try { response = await fetch(base + id); } catch (_) { return { error: "could not reach the asset proxy" }; }
+    if (response.status === 401 || response.status === 403)
+      return { error: "Roblox refused it; the asset cookie is missing or expired" };
+    if (!response.ok) return { error: "asset " + id + " could not be fetched" };
+    const bytes = new Uint8Array(await response.arrayBuffer());
+    const isImage = (bytes[0] === 0x89 && bytes[1] === 0x50) || (bytes[0] === 0xff && bytes[1] === 0xd8) ||
+      (bytes[0] === 0x52 && bytes[1] === 0x49);  // PNG, JPEG, WebP (RIFF)
+    if (isImage) return { image: String(id) };
+    const text = new TextDecoder().decode(bytes.subarray(0, 65536));
+    const match = text.match(/<url>[^<]*?(?:id=|rbxassetid:\/\/)(\d+)/i);
+    return match ? { image: match[1] } : { error: "no template image found in asset " + id };
+  }
+
+  async function resolveCustomClothing() {
+    const images = {};
+    for (const kind of Object.keys(CUSTOM_KINDS)) {
+      const id = customClothing[kind];
+      if (!id) continue;
+      const found = customImages[kind] && customImages[kind].id === id ? customImages[kind] : await lookupTemplate(id);  // failures are retried
+      images[kind] = found.image || String(id);
+      if (!found.image) console.warn("custom " + kind + " " + id + ": " + found.error + "; using the id as an image");
+    }
+    return images;
+  }
+
+  async function setCustomClothing(kind, id) {
+    customClothing[kind] = id;
+    customImages[kind] = null;
+    renderWorn();
+    const note = $("catCustomNote");
+    if (!id) return;
+    note.textContent = "Looking up " + CUSTOM_KINDS[kind] + " " + id + "…";
+    const found = await lookupTemplate(id);
+    if (customClothing[kind] !== id) return;  // replaced or removed meanwhile
+    if (found.image) customImages[kind] = { id, image: found.image };
+    note.textContent = found.image
+      ? CUSTOM_KINDS[kind] + " " + id + " ready (image " + found.image + ")."
+      : found.error + ". It will be tried as a raw image id.";
   }
 
   function itemById(id) {
@@ -1051,6 +1184,11 @@
   function renderWorn() {
     const worn = [];
     for (const kind of ["head", "shirt", "pants", "tshirt", "face"]) {
+      if (customClothing[kind]) {
+        worn.push({ name: CUSTOM_KINDS[kind] + " #" + customClothing[kind] + " (temporary)",
+                    drop: () => setCustomClothing(kind, 0) });
+        continue;
+      }
       const item = itemById(avatar[kind]);
       if (item) worn.push(item);
     }
@@ -1079,7 +1217,7 @@
       x.className = "btn";
       x.textContent = "x";
       x.title = "Remove " + item.name;
-      x.addEventListener("click", () => wear(item));
+      x.addEventListener("click", () => (item.drop ? item.drop() : wear(item)));
       chip.appendChild(x);
       bar.appendChild(chip);
     }
@@ -1379,6 +1517,15 @@
       else if (catalogPage.classList.contains("open")) closeCatalog();
     });
     buildColourPickers();
+    $("catCustom").addEventListener("submit", (event) => {
+      event.preventDefault();
+      const input = $("catCustomId");
+      // Accepts a bare id or a pasted roblox.com/catalog/<id>/... link.
+      const id = Number((input.value.match(/\d+/) || [])[0]);
+      if (!Number.isSafeInteger(id) || id <= 0) { input.focus(); return; }
+      setCustomClothing($("catCustomType").value, id);
+      input.value = "";
+    });
     installRenderOptions();
     updateDiag();
     renderWorn();
