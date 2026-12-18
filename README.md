@@ -45,13 +45,11 @@ needs a physical keyboard.
 
 `web/` is also published as a static site from the `gh-pages` branch. Static
 hosts cannot send the COOP/COEP headers the threaded engine needs, so
-`coi-serviceworker.js` provides cross-origin isolation, and the page cannot
-read the asset cookie itself. To load Roblox-hosted avatars and textures there,
-deploy [`port/worker/asset-proxy.js`](port/worker/asset-proxy.js) as a
-Cloudflare Worker with a `ROBLOSECURITY_COOKIE` secret and point
-`web/asset-proxy.json` at it (`{"base": "https://<worker>"}`). Without the
-proxy the site still lists places and plays them, just with missing remote
-assets.
+`coi-serviceworker.js` provides cross-origin isolation. Roblox-hosted avatars
+and textures load through a Cloudflare Worker that the hosted page already
+uses, so there is nothing to set up. To run your own copy, deploy
+[`port/worker/asset-proxy.js`](port/worker/asset-proxy.js) as a Cloudflare
+Worker and point `web/asset-proxy.json` at it (`{"base": "https://<worker>"}`).
 
 ## Features
 
@@ -68,13 +66,10 @@ assets.
   accessories, classic heads and faces, and 38 body colours taken from the
   2016 engine's BrickColor table. Worn items persist in the browser and are
   applied to your character. Item meshes and textures come
-  from Roblox: the local server with a saved `.ROBLOSECURITY` cookie is the
-  default source, and a static host can use the Worker proxy instead (see
-  [Hosting](#hosting)).
+  from Roblox (see [Hosting](#hosting)).
 - Custom clothing by id: the catalog's sidebar takes any shirt, pants or
   t-shirt asset id (or a pasted catalog link), old or new, and wears it until
-  you reload the page. It needs a working asset source (see below). A t-shirt
-  graphic only shows on the front of the torso.
+  you reload the page. A t-shirt graphic only shows on the front of the torso.
 - Settings page: graphics mode/quality, fullscreen, camera/movement mode,
   mouse sensitivity, volume, screenshots and recording.
 - Optional "Unlock FPS" switch on the menu; the stock client caps at 30 FPS.
@@ -86,10 +81,6 @@ assets.
 ## Known limitations
 
 - No networking: Players and Player are local, no multiplayer, no server.
-- Remote Roblox assets need a working asset source: the local `/asset` proxy
-  with a `.ROBLOSECURITY` cookie, or the Worker proxy on a static host. Without
-  one, catalogs still list and places still load, but Roblox-hosted meshes and
-  textures are missing.
 - Some places ship scripts that were written for newer Roblox or depend on
   Studio-only modules; those games load but their own logic can fail. The tab
   stays responsive.
@@ -111,7 +102,8 @@ the build/serve commands are in [`port/COMMANDS.md`](port/COMMANDS.md).
 
 ## Credits
 
-- Built with [OpenCode](https://opencode.ai) and DeepSeek v4.1 1017.
+- Built with [OpenCode](https://opencode.ai) and DeepSeek v4.1 1017, and with
+  [Claude Code](https://claude.com/claude-code) and Claude.
 - The 2016 Roblox source tree the engine is built from comes from
   <https://github.com/SANS3R66/roblox-2016-source-code>.
 
