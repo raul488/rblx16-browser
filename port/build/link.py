@@ -84,7 +84,7 @@ def main() -> int:
                       if "network_excluded" not in o.parts and o.name not in skip]
                      + list((OUT / "gfxobj").rglob("*.o")))
     print(f"linking {len(objects)} objects...")
-    link = ["em++", "-O0", "-pthread"] + [str(o) for o in objects]
+    link = ["em++", "-O2", "-pthread"] + [str(o) for o in objects]
     link += [
         "-fwasm-exceptions",
         "-o", str(WEB / "rblx2016.js"),
@@ -106,16 +106,16 @@ def main() -> int:
         "-sMAX_WEBGL_VERSION=2",
         "-sFULL_ES3=1",
         "-sGL_ENABLE_GET_PROC_ADDRESS=1",
-        "-sASSERTIONS=2",
+        "-sASSERTIONS=" + os.environ.get("RBLX_ASSERTIONS", "0"),
         "-sSTACK_SIZE=8388608",
         "-sDEFAULT_PTHREAD_STACK_SIZE=8388608",
         "--profiling-funcs",
-        "-sSTACK_OVERFLOW_CHECK=2",
+        "-sSTACK_OVERFLOW_CHECK=" + os.environ.get("RBLX_ASSERTIONS", "0"),
         "-sNO_EXIT_RUNTIME=1",
         "-sFETCH=1",
         "--preload-file", str(ROOT / "web" / "content") + "@/content",
         "--preload-file", str(ROOT / "web" / "shaders") + "@/shaders",
-        "-sEXPORTED_FUNCTIONS=_rblx_start_place,_rblx_load_place,_rblx_loading_gui_ready,_rblx_stop,_rblx_frame,_rblx_resize,_rblx_has_view,_rblx_last_error,_rblx_test_thread,_rblx_frame_count,_rblx_set_camera,_rblx_set_fullscreen,_rblx_set_unlock_fps,_rblx_set_avatar,_rblx_set_asset_proxy,_rblx_set_render_option,_rblx_touch_event,_rblx_debug_player,_rblx_key_event,_rblx_mouse_button,_rblx_mouse_move,_rblx_mouse_wheel,_rblx_force_character,_rblx_run_script,_rblx_debug_joints,_rblx_debug_anim,_rblx_debug_asset,_rblx_debug_gui,_rblx_audio_ended,_malloc,_free",
+        "-sEXPORTED_FUNCTIONS=_rblx_start_place,_rblx_load_place,_rblx_loading_gui_ready,_rblx_stop,_rblx_frame,_rblx_resize,_rblx_has_view,_rblx_last_error,_rblx_test_thread,_rblx_frame_count,_rblx_set_camera,_rblx_set_fullscreen,_rblx_set_unlock_fps,_rblx_set_avatar,_rblx_set_asset_proxy,_rblx_set_render_option,_rblx_touch_event,_rblx_debug_player,_rblx_key_event,_rblx_mouse_button,_rblx_mouse_move,_rblx_mouse_wheel,_rblx_mouse_lock_center,_rblx_force_character,_rblx_run_script,_rblx_debug_joints,_rblx_debug_anim,_rblx_debug_asset,_rblx_debug_gui,_rblx_audio_ended,_malloc,_free",
         "-sEXPORTED_RUNTIME_METHODS=ccall,cwrap,HEAPU8,HEAPU32",
     ]
     r = subprocess.run(link, env=env())

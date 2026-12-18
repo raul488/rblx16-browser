@@ -18,6 +18,12 @@
 
 #include "rbx/Profiler.h"
 
+#ifdef __EMSCRIPTEN__
+#include <atomic>
+// Set by rblx_frame once it steps physics itself (see main.cpp).
+namespace rblx2016 { extern std::atomic<bool> physicsOnMainThread; }
+#endif
+
 DYNAMIC_FASTFLAGVARIABLE(HeartBeatCanRunTwiceFor30Hz, true)
 DYNAMIC_FASTFLAGVARIABLE(PhysicsFPSTimerFix, false)
 DYNAMIC_FASTFLAGVARIABLE(ScriptExecutionContextApi, false)
@@ -154,6 +160,14 @@ public:
 		shared_ptr<DataModel> d(dataModel.lock());
 		if (!d)
 			return TaskScheduler::Done;
+
+#ifdef __EMSCRIPTEN__
+		// Physics on its own thread aliases against the browser's frame clock
+		// (frames see 0 or 2 steps) and contends for the write lock; the frame
+		// loop steps it right before rendering instead.
+		if (rblx2016::physicsOnMainThread.load())
+			return TaskScheduler::Stepped;
+#endif
 
 		FASTLOG1(FLog::DataModelJobs, "Physics Job start, data model: %p", d.get());
 		DataModel::scoped_write_request request(d.get());

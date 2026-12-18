@@ -42,7 +42,7 @@ INCLUDES = [
 
 CXXFLAGS = [
     "-std=c++11",
-    "-fwasm-exceptions", "-O0", "-pthread", "-fpermissive", "-fdeclspec", "-w",
+    "-fwasm-exceptions", "-O2", "-fno-strict-aliasing", "-pthread", "-fpermissive", "-fdeclspec", "-w",
     "-Wno-c++11-narrowing", "-DROBLOX_BOOST_CONFIGS", "-DRBX_SIMD_USE_SSE",
     "-msimd128", "-msse2", "-sUSE_SDL=2", "-sUSE_ZLIB=1",
 ]
@@ -74,7 +74,7 @@ def compile_one(src: Path, force: bool = False) -> tuple[str, int, str]:
     is_c = src.suffix == ".c"
     cmd = [str(EMCC if is_c else EMXX)]
     if is_c:
-        cmd += ["-std=c99", "-O0", "-pthread", "-w", "-fwasm-exceptions", "-sUSE_ZLIB=1"]
+        cmd += ["-std=c99", "-O2", "-fno-strict-aliasing", "-pthread", "-w", "-fwasm-exceptions", "-sUSE_ZLIB=1"]
     else:
         cmd += CXXFLAGS
     for inc in INCLUDES:

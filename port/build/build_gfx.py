@@ -51,7 +51,7 @@ INCLUDES = [
 CXXFLAGS = [
     "-std=c++11",
     "-fwasm-exceptions",
-    "-O0",
+    "-O2", "-fno-strict-aliasing",
     "-pthread",
     "-fpermissive",
     "-fdeclspec",
@@ -143,7 +143,7 @@ def main() -> int:
         is_c = src.suffix == ".c"
         cmd = [str(EMCC if is_c else EMXX)]
         if is_c:
-            cmd += ["-std=c99", "-O0", "-pthread", "-w", "-fwasm-exceptions", "-DFT2_BUILD_LIBRARY"]
+            cmd += ["-std=c99", "-O2", "-fno-strict-aliasing", "-pthread", "-w", "-fwasm-exceptions", "-DFT2_BUILD_LIBRARY"]
         else:
             cmd += CXXFLAGS + extra + ["-O2", "-fno-strict-aliasing"]
         for inc in INCLUDES:

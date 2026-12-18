@@ -24,6 +24,8 @@
 #include "v8datamodel/ContentProvider.h"
 #include "v8datamodel/DataModel.h"
 #include "v8datamodel/Game.h"
+#include "util/RunStateOwner.h"
+#include "v8kernel/Constants.h"
 #include "v8datamodel/Workspace.h"
 #include "v8world/World.h"
 #include "v8datamodel/PartInstance.h"
@@ -77,6 +79,8 @@ namespace {
     int g_lastError = 0;
     volatile int g_frameCount = 0;
     std::atomic<bool> g_exitRequested(false);
+    // Effective MouseBehavior.LockCenter (false while a modal GUI is open).
+    std::atomic<bool> g_mouseLockCenter(false);
     std::string g_pendingPlace;
     std::atomic<bool> g_placeParseStarted(false);
     std::atomic<bool> g_placeLoaded(false);
@@ -390,6 +394,7 @@ struct AvatarEntry {
     std::string type;
     long long id = 0;
     std::string value;  // part lists for packages, unused otherwise
+    bool image = false; // custom clothing: id is the template image, not a scraped catalog item
 };
 
 std::vector<AvatarEntry> parseAvatarSpec(const std::string& spec, int* body) {
@@ -413,6 +418,11 @@ std::vector<AvatarEntry> parseAvatarSpec(const std::string& spec, int* body) {
             continue;
         }
         AvatarEntry e;
+        // "cshirt:N" etc: a temporary custom id the page resolved to its image.
+        if (type == "cshirt" || type == "cpants" || type == "ctshirt") {
+            e.image = true;
+            type = type.substr(1);
+        }
         e.type = type;
         e.value = value;
         e.id = std::atoll(value.c_str());
@@ -421,8 +431,9 @@ std::vector<AvatarEntry> parseAvatarSpec(const std::string& spec, int* body) {
     return entries;
 }
 
-std::string avatarUrl(const std::string& base, long long id) {
-    return base + "catalog/item/" + std::to_string(id);
+std::string avatarUrl(const std::string& base, const AvatarEntry& e) {
+    if (e.image) return "rbxassetid://" + std::to_string(e.id);
+    return base + "catalog/item/" + std::to_string(e.id);
 }
 
 void addCharacterAttachment(RBX::PartInstance* part, const char* name, const G3D::Vector3& offset) {
@@ -515,22 +526,22 @@ void applyAvatarTask(const boost::shared_ptr<RBX::DataModel>& dm, const std::str
             if (isAccessoryModel(e.type)) continue;
             if (e.type == "shirt") {
                 boost::shared_ptr<RBX::Shirt> item = RBX::Creatable<RBX::Instance>::create<RBX::Shirt>();
-                item->setTemplate(RBX::TextureId(avatarUrl(base, e.id)));
+                item->setTemplate(RBX::TextureId(avatarUrl(base, e)));
                 worn.push_back(item);
             } else if (e.type == "pants") {
                 boost::shared_ptr<RBX::Pants> item = RBX::Creatable<RBX::Instance>::create<RBX::Pants>();
-                item->setTemplate(RBX::TextureId(avatarUrl(base, e.id)));
+                item->setTemplate(RBX::TextureId(avatarUrl(base, e)));
                 worn.push_back(item);
             } else if (e.type == "tshirt") {
                 boost::shared_ptr<RBX::ShirtGraphic> item =
                     RBX::Creatable<RBX::Instance>::create<RBX::ShirtGraphic>();
                 RBX::ShirtGraphic::prop_Graphic.setValue(item.get(),
-                    RBX::TextureId(avatarUrl(base, e.id)));
+                    RBX::TextureId(avatarUrl(base, e)));
                 worn.push_back(item);
             } else if (e.type == "face") {
                 boost::shared_ptr<RBX::Decal> item = RBX::Creatable<RBX::Instance>::create<RBX::Decal>();
                 item->setName("face");
-                item->setTexture(RBX::TextureId(avatarUrl(base, e.id)));
+                item->setTexture(RBX::TextureId(avatarUrl(base, e)));
                 worn.push_back(item);
             }
         }
@@ -581,7 +592,7 @@ void startAvatarApplication(const boost::shared_ptr<RBX::DataModel>& dm,
                 std::vector<boost::shared_ptr<RBX::Instance>> loaded;
                 try {
                     contentProvider->blockingLoadInstances(
-                        RBX::ContentId(avatarUrl(base, e.id)), loaded);
+                        RBX::ContentId(avatarUrl(base, e)), loaded);
                 } catch (const std::exception& ex) {
                     RBX::StandardOut::singleton()->printf(RBX::MESSAGE_WARNING,
                         "RBLX2016: %s %lld failed: %s", e.type.c_str(), e.id, ex.what());
@@ -629,6 +640,8 @@ EMSCRIPTEN_KEEPALIVE void rblx_set_avatar(const char* spec) {
         "RBLX2016: avatar spec %s", g_avatarSpec.c_str());
 }
 
+extern "C++" { namespace rblx2016 { std::atomic<bool> physicsOnMainThread{false}; } }
+
 EMSCRIPTEN_KEEPALIVE void rblx_frame() {
     rblx_audio_pump();
     if (g_exitRequested.exchange(false))
@@ -648,7 +661,30 @@ EMSCRIPTEN_KEEPALIVE void rblx_frame() {
         // The desktop client's frame loop does this before rendering; it drives
         // UserInputService, RenderStepped and the camera.
         RBX::DataModel::LegacyLock lock(g_dataModel, RBX::DataModelJob::Write);
+        // Fixed 1/60 physics steps run here, in lockstep with rendering, so the
+        // character and the camera that follows it advance together. A
+        // scheduler-thread physics job gave frames 0 or 2 steps and made
+        // movement twitch.
+        if (g_placeLoaded.load()) {
+            rblx2016::physicsOnMainThread.store(true);
+            RBX::RunService* run = g_dataModel->find<RBX::RunService>();
+            if (run && run->isRunning()) {
+                static double physicsRemainder = 0.0;
+                const double fixedStep = RBX::Constants::uiDt();
+                // vsync jitter (16.2 ms, 17.1 ms...) would otherwise round to 0 or 2 steps.
+                physicsRemainder += std::fabs(dt - fixedStep) < fixedStep * 0.1 ? fixedStep : dt;
+                int steps = (int)std::floor(physicsRemainder / fixedStep + 1e-6);
+                if (steps > 8) { steps = 8; physicsRemainder = 0.0; }
+                else physicsRemainder = std::max(0.0, physicsRemainder - steps * fixedStep);
+                for (int i = 0; i < steps; ++i)
+                    g_dataModel->physicsStep((float)fixedStep, fixedStep, 0.0, 1);
+            }
+        }
         g_dataModel->renderStep(dt);
+        // The desktop client centres the cursor itself in LockCenter (first
+        // person, shift lock, guns); the shell has to do it with pointer lock.
+        if (RBX::UserInputService* uis = RBX::ServiceProvider::find<RBX::UserInputService>(g_dataModel.get()))
+            g_mouseLockCenter.store(uis->getMouseWrapMode() == RBX::UserInputService::WRAP_NONEANDCENTER);
         // Places without a SpawnLocation (or with broken spawn scripts) never
         // get a character; retry auto-load once a second, ten times.
         if (g_placeLoaded.load() && g_characterAttempts < 10) {
@@ -773,6 +809,8 @@ EMSCRIPTEN_KEEPALIVE void rblx_set_unlock_fps(int on) {
     RBX::StandardOut::singleton()->printf(RBX::MESSAGE_INFO,
         "RBLX2016: FPS cap %s", on ? "unlocked" : "30 FPS");
 }
+
+EMSCRIPTEN_KEEPALIVE int rblx_mouse_lock_center() { return g_mouseLockCenter.load() ? 1 : 0; }
 
 EMSCRIPTEN_KEEPALIVE int rblx_has_view() { return g_view ? 1 : 0; }
 

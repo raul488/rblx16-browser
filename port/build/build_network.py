@@ -47,7 +47,7 @@ INCLUDES = [
 
 CXXFLAGS = [
     "-std=c++11",
-    "-fwasm-exceptions", "-O0", "-pthread", "-fpermissive", "-fdeclspec", "-w",
+    "-fwasm-exceptions", "-O2", "-fno-strict-aliasing", "-pthread", "-fpermissive", "-fdeclspec", "-w",
     "-Wno-c++11-narrowing", "-DROBLOX_BOOST_CONFIGS", "-DRBX_SIMD_USE_SSE",
     "-msimd128", "-msse2", "-sUSE_SDL=2",
 ]
@@ -58,6 +58,7 @@ EXCLUDE = [
     "NetworkClusterPacketCache.cpp",  # terrain streaming, not used offline
     "API.cpp",                   # network version handshake, not used offline
     "GameConfigurer.cpp",        # Windows launcher configuration
+    "Server.cpp",                # headless server entry, needs sys/cdefs.h; never linked
     "raknet/",
 ]
 
@@ -86,7 +87,7 @@ def compile_one(rel: str, force: bool = False) -> tuple[str, int, str]:
     is_c = src.suffix == ".c"
     cmd = [str(EMCC if is_c else EMXX)]
     if is_c:
-        cmd += ["-std=c99", "-O0", "-pthread", "-w"]
+        cmd += ["-std=c99", "-O2", "-fno-strict-aliasing", "-pthread", "-w"]
     else:
         cmd += CXXFLAGS
     if rel.lower() == "player.cpp":

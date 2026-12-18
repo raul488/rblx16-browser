@@ -20,6 +20,7 @@ import re
 import sys
 import tempfile
 import threading
+import urllib.error
 import urllib.parse
 import urllib.request
 
@@ -262,7 +263,9 @@ class Handler(http.server.SimpleHTTPRequestHandler):
                 sys.stderr.write(
                     "  assetdelivery needs a Roblox session: set ROBLOSECURITY "
                     "or write the cookie value to asset-cookie.txt next to web/\n")
-            self.send_error(404, "asset fetch failed")
+            # 401/403 passes through so the page can say the cookie is the problem.
+            denied = isinstance(exc, urllib.error.HTTPError) and exc.code in (401, 403)
+            self.send_error(exc.code if denied else 404, "asset fetch failed")
             return
         self.send_response(200)
         self.send_header("Content-Type", "application/octet-stream")

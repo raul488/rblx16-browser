@@ -53,7 +53,7 @@ INCLUDES = [
 CFLAGS = [
     "-std=c99",
     "-fwasm-exceptions",
-    "-O0",
+    "-O2", "-fno-strict-aliasing",
     "-pthread",
     "-w",
     "-msimd128",
@@ -64,7 +64,7 @@ CFLAGS = [
 CXXFLAGS = [
     "-std=c++11",
     "-fwasm-exceptions",
-    "-O0",
+    "-O2", "-fno-strict-aliasing",
     "-pthread",
     "-fpermissive",
     "-fdeclspec",
@@ -76,38 +76,6 @@ CXXFLAGS = [
     "-msse2",
     "-sUSE_SDL=2",
 ]
-
-# Place loading and first-join scripting dominate startup. Their translation
-# units are optimized even though the rest of the engine stays -O0 for easy
-# debugging (the last -O wins).
-OPTIMIZED_SOURCES = (
-    "v8xml/",
-    "v8tree/instance.cpp",
-    "v8world/",
-    "v8kernel/",
-    "v8tree/service.cpp",
-    "v8tree/reflection.cpp",
-    "v8datamodel/datamodel.cpp",
-    "v8datamodel/gui",
-    "v8datamodel/textlabel",
-    "v8datamodel/imagelabel",
-    "v8datamodel/imagebutton",
-    "v8datamodel/textbutton",
-    "v8datamodel/textbox",
-    "v8datamodel/camera.cpp",
-    "v8datamodel/lighting.cpp",
-    "v8datamodel/sky.cpp",
-    "v8datamodel/megacluster",
-    "v8datamodel/smoothcluster",
-    "v8datamodel/workspace.cpp",
-    "v8datamodel/partinstance.cpp",
-    "v8datamodel/primitive.cpp",
-    "v8datamodel/scriptcontext",
-    "script/",
-    "lua-5.1.4/src/",
-    "humanoid/humanoid.cpp",
-    "network/player.cpp",
-)
 
 EXCLUDE_PARTS = [
     "\\Win32\\", "/Win32/",
@@ -204,9 +172,6 @@ def compile_one(args) -> tuple[str, int, str, str]:
     if not is_c and src.suffix == ".c":
         cmd += ["-x", "c++"]
     cmd += CFLAGS if is_c else CXXFLAGS
-    rel_key = rel.replace("\\", "/").lower()
-    if any(part in rel_key for part in OPTIMIZED_SOURCES):
-        cmd += ["-O2", "-fno-strict-aliasing"]
     for inc in INCLUDES:
         cmd += ["-I", str(inc)]
     cmd += ["-isystem", str(BOOST)]

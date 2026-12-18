@@ -30,7 +30,7 @@ INCLUDES = [
 
 CXXFLAGS = [
     "-std=c++11",
-    "-fwasm-exceptions", "-O0", "-pthread", "-fpermissive", "-fdeclspec", "-w",
+    "-fwasm-exceptions", "-O2", "-fno-strict-aliasing", "-pthread", "-fpermissive", "-fdeclspec", "-w",
     "-Wno-c++11-narrowing", "-DROBLOX_BOOST_CONFIGS",
     "-msimd128", "-msse2", "-sUSE_SDL=2",
 ]
