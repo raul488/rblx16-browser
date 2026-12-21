@@ -179,6 +179,13 @@ EMSCRIPTEN_KEEPALIVE int rblx_start_place(const unsigned char* data, int size, c
         // Weld accessories to the character attachment they name, not to the
         // head.
         FLog::SetValue("AccessoriesAndAttachments", "true");
+        // The stock ControlScript only requires its Lua VehicleController
+        // (which writes VehicleSeat.Throttle/Steer from the move vector) when
+        // this user feature is on. The flag has no C++ definition, so without
+        // this IsUserFeatureEnabled throws, the script's pcall swallows it and
+        // no vehicle ever receives input. The native C++ VehicleController is
+        // never instantiated by the engine.
+        FLog::SetValue("UserUseLuaVehicleController", "true");
         // Mesh offsets (package body parts) must be applied in part space.
         // Auto throttle reacts to scheduler jitter and halves the simulation
         // rate; this is local Play Solo, so keep full-rate physics.
