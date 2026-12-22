@@ -15,6 +15,7 @@
 #include <functional>
 #include <boost/bind.hpp>
 #include <algorithm>
+#include <map>
 #include <array>
 #include <cmath>
 #include <chrono>
@@ -42,6 +43,8 @@
 #include "FastLog.h"
 #include "v8datamodel/Tool.h"
 #include "v8datamodel/JointInstance.h"
+#include "v8datamodel/Accoutrement.h"
+#include "v8datamodel/DataModelMesh.h"
 #include "humanoid/Humanoid.h"
 #include "network/Players.h"
 #include "network/Player.h"
@@ -55,6 +58,7 @@
 #include "script/ScriptContext.h"
 #include "script/CoreScript.h"
 #include "script/script.h"
+#include "BodyScale.h"
 #include "WebView.h"
 #include "RenderSettingsItem.h"
 #include "v8xml/Serializer.h"
@@ -186,6 +190,10 @@ EMSCRIPTEN_KEEPALIVE int rblx_start_place(const unsigned char* data, int size, c
         // no vehicle ever receives input. The native C++ VehicleController is
         // never instantiated by the engine.
         FLog::SetValue("UserUseLuaVehicleController", "true");
+        // R15 characters are opt-in ("rig:R15" in the avatar spec) and stand
+        // on Humanoid.HipHeight, which is 0 on the R6 rig.
+        FLog::SetValue("UseR15Character", "true");
+        FLog::SetValue("EnableHipHeight", "true");
         // Mesh offsets (package body parts) must be applied in part space.
         // Auto throttle reacts to scheduler jitter and halves the simulation
         // rate; this is local Play Solo, so keep full-rate physics.
@@ -265,6 +273,8 @@ EMSCRIPTEN_KEEPALIVE int rblx_load_place() {
         g_dataModel->submitTask([place](RBX::DataModel* dm) {
           auto doLoad = [&]() {
             RBX::Security::Impersonator impersonate(RBX::Security::LocalGUI_);
+            // Before anything can spawn the player; the page sends the spec first.
+            dm->setForceR15(g_avatarSpec.find("rig:R15") != std::string::npos);
             auto phaseStart = std::chrono::steady_clock::now();
             std::stringstream stream(place);
             Serializer serializer;
@@ -392,19 +402,20 @@ EMSCRIPTEN_KEEPALIVE int rblx_load_place() {
 
 // ---------------------------------------------------------------- avatar
 // The page owns the catalog and sends the selection as
-// "shirt:1;pants:2;acc:3;body:24,24,24,24,24,24". Everything is worn through
-// Player::LoadCharacterAppearance, which welds accessories and routes the
-// face decal to the head.
+// "pkg:1;shirt:2;acc:3;body:24,24,24,24,24,24;rig:R15;scale:1,1,1,0,0".
+// Everything is worn through Player::LoadCharacterAppearance, which welds
+// accessories and routes the face decal to the head. On R15 a package's limbs
+// are swapped in first and the body is scaled last.
 namespace {
 
 struct AvatarEntry {
     std::string type;
     long long id = 0;
-    std::string value;  // part lists for packages, unused otherwise
     bool image = false; // custom clothing: id is the template image, not a scraped catalog item
 };
 
-std::vector<AvatarEntry> parseAvatarSpec(const std::string& spec, int* body) {
+std::vector<AvatarEntry> parseAvatarSpec(const std::string& spec, int* body,
+                                          rblx2016::BodyScale* scale) {
     std::vector<AvatarEntry> entries;
     for (int i = 0; i < 6; ++i) body[i] = 24;
     size_t pos = 0;
@@ -424,6 +435,10 @@ std::vector<AvatarEntry> parseAvatarSpec(const std::string& spec, int* body) {
                 body[slot++] = std::atoi(part.c_str());
             continue;
         }
+        if (type == "scale") {
+            *scale = rblx2016::parseBodyScale(value);
+            continue;
+        }
         AvatarEntry e;
         // "cshirt:N" etc: a temporary custom id the page resolved to its image.
         if (type == "cshirt" || type == "cpants" || type == "ctshirt") {
@@ -431,9 +446,8 @@ std::vector<AvatarEntry> parseAvatarSpec(const std::string& spec, int* body) {
             type = type.substr(1);
         }
         e.type = type;
-        e.value = value;
         e.id = std::atoll(value.c_str());
-        if (e.id > 0 || type == "pkg" || type == "pkghead") entries.push_back(e);
+        if (e.id > 0) entries.push_back(e);
     }
     return entries;
 }
@@ -455,8 +469,15 @@ void addCharacterAttachment(RBX::PartInstance* part, const char* name, const G3D
 }
 
 // R6 characters have no attachment points; accessories weld to them by name.
+// The R15 rig has some of them, and addCharacterAttachment keeps those.
 void ensureCharacterAttachments(RBX::Humanoid* humanoid) {
     if (!humanoid) return;
+    const bool r15 = humanoid->getUseR15();
+    // R15 splits the waist off the torso and names its arms differently.
+    auto r15Part = [humanoid](const char* name) {
+        return RBX::Instance::fastDynamicCast<RBX::PartInstance>(
+            humanoid->getParent()->findFirstChildByName(name));
+    };
     if (RBX::PartInstance* head = humanoid->getHeadSlow()) {
         G3D::Vector3 s = head->getPartSizeXml();
         addCharacterAttachment(head, "HatAttachment", G3D::Vector3(0, s.y * 0.5f, 0));
@@ -471,19 +492,25 @@ void ensureCharacterAttachments(RBX::Humanoid* humanoid) {
         addCharacterAttachment(torso, "BodyBackAttachment", G3D::Vector3(0, 0, hz));
         addCharacterAttachment(torso, "LeftCollarAttachment", G3D::Vector3(-hx, hy, 0));
         addCharacterAttachment(torso, "RightCollarAttachment", G3D::Vector3(hx, hy, 0));
+    }
+    if (RBX::PartInstance* torso = r15 ? r15Part("LowerTorso") : humanoid->getVisibleTorsoSlow()) {
+        G3D::Vector3 s = torso->getPartSizeXml();
+        const float hy = s.y * 0.5f, hz = s.z * 0.5f;
         addCharacterAttachment(torso, "WaistCenterAttachment", G3D::Vector3(0, -hy, 0));
         addCharacterAttachment(torso, "WaistFrontAttachment", G3D::Vector3(0, -hy, -hz));
         addCharacterAttachment(torso, "WaistBackAttachment", G3D::Vector3(0, -hy, hz));
     }
-    if (RBX::PartInstance* arm = humanoid->getLeftArmSlow()) {
+    if (RBX::PartInstance* arm = r15 ? r15Part("LeftUpperArm") : humanoid->getLeftArmSlow()) {
         G3D::Vector3 s = arm->getPartSizeXml();
         addCharacterAttachment(arm, "LeftShoulderAttachment", G3D::Vector3(0, s.y * 0.5f, 0));
-        addCharacterAttachment(arm, "LeftGripAttachment", G3D::Vector3(0, -s.y * 0.5f, 0));
+        // No grip on R15: Tool welds read its rotation, and tools would turn.
+        if (!r15) addCharacterAttachment(arm, "LeftGripAttachment", G3D::Vector3(0, -s.y * 0.5f, 0));
     }
-    if (RBX::PartInstance* arm = humanoid->getRightArmSlow()) {
+    if (RBX::PartInstance* arm = r15 ? r15Part("RightUpperArm") : humanoid->getRightArmSlow()) {
         G3D::Vector3 s = arm->getPartSizeXml();
         addCharacterAttachment(arm, "RightShoulderAttachment", G3D::Vector3(0, s.y * 0.5f, 0));
-        addCharacterAttachment(arm, "RightGripAttachment", G3D::Vector3(0, -s.y * 0.5f, 0));
+        // No grip on R15: Tool welds read its rotation, and tools would turn.
+        if (!r15) addCharacterAttachment(arm, "RightGripAttachment", G3D::Vector3(0, -s.y * 0.5f, 0));
     }
 }
 
@@ -514,11 +541,186 @@ void collectAppearance(const boost::shared_ptr<RBX::Instance>& root,
             collectAppearance((*root->getChildren())[i], out);
 }
 
+// Motor6D chain from the root part to `part` in the rest pose.
+bool restFrame(RBX::PartInstance* part, const std::vector<RBX::JointInstance*>& joints,
+               G3D::CoordinateFrame& out, int depth = 0) {
+    if (part->getName() == "HumanoidRootPart") {
+        out = G3D::CoordinateFrame();
+        return true;
+    }
+    for (RBX::JointInstance* joint : joints) {
+        if (!RBX::Instance::fastDynamicCast<RBX::Motor6D>(joint) || joint->getPart1() != part ||
+            !joint->getPart0() || depth > 8)
+            continue;
+        G3D::CoordinateFrame parent;
+        if (!restFrame(joint->getPart0(), joints, parent, depth + 1)) return false;
+        out = parent * joint->getC0() * joint->getC1().inverse();
+        return true;
+    }
+    return false;
+}
+
+void collectJoints(RBX::Instance* node, std::vector<RBX::JointInstance*>& joints) {
+    if (RBX::JointInstance* joint = RBX::Instance::fastDynamicCast<RBX::JointInstance>(node))
+        joints.push_back(joint);
+    if (node->getChildren())
+        for (size_t i = 0; i < node->getChildren()->size(); ++i)
+            collectJoints((*node->getChildren())[i].get(), joints);
+}
+
+// Gives an R15 character a package's limbs: size, mesh and attachments move onto
+// the existing parts, so their colour, joints and identity survive. Returns how
+// many parts took one.
+int wearPackageLimbs(RBX::Instance* character,
+                     const std::vector<boost::shared_ptr<RBX::Instance>>& limbs) {
+    int swapped = 0;
+    for (const boost::shared_ptr<RBX::Instance>& limb : limbs) {
+        RBX::PartInstance* source = RBX::Instance::fastDynamicCast<RBX::PartInstance>(limb.get());
+        RBX::PartInstance* part = source ? RBX::Instance::fastDynamicCast<RBX::PartInstance>(
+            character->findFirstChildByName(source->getName())) : nullptr;
+        RBX::FileMesh* from = source ? source->findFirstChildOfType<RBX::FileMesh>() : nullptr;
+        if (!part || !from) continue;
+        part->setPartSizeXml(source->getPartSizeXml());
+        if (RBX::FileMesh* mesh = part->findFirstChildOfType<RBX::FileMesh>()) {
+            mesh->setMeshId(from->getMeshId());
+            mesh->setTextureId(from->getTextureId());
+            mesh->setScale(from->getScale());
+            mesh->setOffset(G3D::Vector3::zero());
+        } else {
+            from->setParent(part);
+        }
+        std::vector<boost::shared_ptr<RBX::Instance>> added;
+        for (size_t i = 0; i < source->numChildren(); ++i) {
+            RBX::Attachment* attachment =
+                RBX::Instance::fastDynamicCast<RBX::Attachment>(source->getChild(i));
+            if (!attachment) continue;
+            if (RBX::Attachment* old = RBX::Instance::fastDynamicCast<RBX::Attachment>(
+                    part->findFirstChildByName(attachment->getName())))
+                old->setFrameInPart(attachment->getFrameInPart());
+            else
+                added.push_back(RBX::shared_from(source->getChild(i)));
+        }
+        for (const boost::shared_ptr<RBX::Instance>& attachment : added) attachment->setParent(part);
+        ++swapped;
+    }
+    if (!swapped) return 0;
+    std::vector<RBX::JointInstance*> joints;
+    collectJoints(character, joints);
+    for (RBX::JointInstance* joint : joints) {
+        if (!RBX::Instance::fastDynamicCast<RBX::Motor6D>(joint)) continue;
+        const std::string name = joint->getName() + "RigAttachment";
+        auto frameOn = [&name](RBX::PartInstance* part) {
+            return part ? RBX::Instance::fastDynamicCast<RBX::Attachment>(
+                              part->findFirstChildByName(name)) : nullptr;
+        };
+        if (RBX::Attachment* at = frameOn(joint->getPart0())) joint->setC0(at->getFrameInPart());
+        if (RBX::Attachment* at = frameOn(joint->getPart1())) joint->setC1(at->getFrameInPart());
+    }
+    return swapped;
+}
+
+// Scales an R15 character in place and stands it on the floor. The Motor6Ds
+// stay, so held tools and the Animator survive; only sizes and offsets change.
+// `newLimbs` needs the HipHeight redone even at default scale.
+// shortcut: accessories added later by place scripts stay unscaled; hook
+// ChildAdded if a place needs them scaled.
+void scaleCharacter(RBX::Humanoid* humanoid, const rblx2016::BodyScale& scale, bool newLimbs) {
+    if (!humanoid || !humanoid->getUseR15() || (scale.isDefault() && !newLimbs)) return;
+    RBX::Instance* character = humanoid->getParent();
+
+    std::map<RBX::PartInstance*, G3D::Vector3> scales;
+    std::vector<RBX::PartInstance*> handles;
+    std::vector<RBX::JointInstance*> joints;
+    collectJoints(character, joints);
+    for (size_t i = 0; i < character->numChildren(); ++i) {
+        RBX::Instance* child = character->getChild(i);
+        if (RBX::PartInstance* part = RBX::Instance::fastDynamicCast<RBX::PartInstance>(child)) {
+            const rblx2016::Scale3 s = rblx2016::limbScale(scale, part->getName());
+            scales[part] = G3D::Vector3(s.x, s.y, s.z);
+        } else if (RBX::Instance::fastDynamicCast<RBX::Accoutrement>(child)) {
+            if (RBX::PartInstance* handle = child->findFirstChildOfType<RBX::PartInstance>())
+                handles.push_back(handle);
+        }
+    }
+    // An accessory takes the scale of the limb it is welded to.
+    for (RBX::PartInstance* handle : handles) {
+        for (RBX::JointInstance* joint : joints) {
+            RBX::PartInstance* other = joint->getPart0() == handle ? joint->getPart1()
+                                     : joint->getPart1() == handle ? joint->getPart0() : nullptr;
+            if (other && scales.count(other)) {
+                scales[handle] = scales[other];
+                break;
+            }
+        }
+    }
+
+    // Each side of a joint moves with its own part. Joints go before
+    // attachments: changing a handle attachment re-reads it into the weld.
+    auto scaleOf = [&](RBX::PartInstance* part) {
+        std::map<RBX::PartInstance*, G3D::Vector3>::const_iterator it = scales.find(part);
+        return it == scales.end() ? G3D::Vector3::one() : it->second;
+    };
+    for (RBX::JointInstance* joint : joints) {
+        RBX::PartInstance* part0 = joint->getPart0();
+        RBX::PartInstance* part1 = joint->getPart1();
+        if (!part0 || !part1) continue;
+        G3D::CoordinateFrame c0 = joint->getC0(), c1 = joint->getC1();
+        // The root part keeps its size, but the body hanging off it does not.
+        c0.translation *= scaleOf(part0->getName() == "HumanoidRootPart" ? part1 : part0);
+        c1.translation *= scaleOf(part1);
+        joint->setC0(c0);
+        joint->setC1(c1);
+    }
+    for (const std::pair<RBX::PartInstance* const, G3D::Vector3>& entry : scales) {
+        RBX::PartInstance* part = entry.first;
+        const G3D::Vector3& s = entry.second;
+        if (s == G3D::Vector3::one()) continue;
+        part->setPartSizeXml(part->getPartSizeXml() * s);
+        // Not getSpecialShape: its cookie is set by the renderer, which has not
+        // seen an accessory worn a moment ago.
+        for (size_t i = 0; i < part->numChildren(); ++i) {
+            if (RBX::DataModelMesh* mesh = RBX::Instance::fastDynamicCast<RBX::DataModelMesh>(part->getChild(i))) {
+                mesh->setScale(mesh->getScale() * s);
+                mesh->setOffset(mesh->getOffset() * s);
+            } else if (RBX::Attachment* attachment = RBX::Instance::fastDynamicCast<RBX::Attachment>(part->getChild(i))) {
+                G3D::CoordinateFrame frame = attachment->getFrameInPart();
+                frame.translation *= s;
+                attachment->setFrameInPart(frame);
+            }
+        }
+    }
+
+    // Stand the lower sole on the floor. Stock foot meshes hang below their
+    // part box; any other foot's box is taken as its mesh box.
+    RBX::PartInstance* root = RBX::Instance::fastDynamicCast<RBX::PartInstance>(
+        character->findFirstChildByName("HumanoidRootPart"));
+    float hipHeight = -1;
+    for (const char* name : {"LeftFoot", "RightFoot"}) {
+        RBX::PartInstance* foot = RBX::Instance::fastDynamicCast<RBX::PartInstance>(
+            character->findFirstChildByName(name));
+        G3D::CoordinateFrame frame;
+        if (!root || !foot || !restFrame(foot, joints, frame)) continue;
+        float sole = foot->getPartSizeXml().y * 0.5f;
+        RBX::FileMesh* mesh = foot->findFirstChildOfType<RBX::FileMesh>();
+        if (mesh && (mesh->getMeshId().toString() == "rbxasset://meshes/382457910.mesh" ||
+                     mesh->getMeshId().toString() == "rbxasset://meshes/382459667.mesh"))
+            sole = rblx2016::kStockSoleOffset * scaleOf(foot).y;
+        hipHeight = std::max(hipHeight, rblx2016::hipHeightFor(
+            frame.translation.y, sole, root->getPartSizeXml().y));
+    }
+    if (hipHeight >= 0) humanoid->setHipHeight(hipHeight);
+    RBX::StandardOut::singleton()->printf(RBX::MESSAGE_INFO,
+        "RBLX2016: body scaled %.2f/%.2f/%.2f/%.2f/%.2f, hip height %.3f",
+        scale.height, scale.width, scale.head, scale.proportion, scale.bodyType, hipHeight);
+}
+
 void applyAvatarTask(const boost::shared_ptr<RBX::DataModel>& dm, const std::string& base,
                      const std::vector<AvatarEntry>& entries, std::array<int, 6> body,
+                     rblx2016::BodyScale scale,
                      const std::vector<boost::shared_ptr<RBX::Instance>>& hats,
-                     const std::vector<boost::shared_ptr<RBX::Instance>>& heads) {
-    dm->submitTask([base, entries, body, hats, heads](RBX::DataModel* model) {
+                     const std::vector<boost::shared_ptr<RBX::Instance>>& heads,
+                     const std::vector<boost::shared_ptr<RBX::Instance>>& limbs) {
+    dm->submitTask([base, entries, body, scale, hats, heads, limbs](RBX::DataModel* model) {
         RBX::Network::Players* players = model->find<RBX::Network::Players>();
         RBX::Network::Player* player = players
             ? RBX::Instance::fastDynamicCast<RBX::Network::Player>(players->getLocalPlayerDangerous())
@@ -527,10 +729,32 @@ void applyAvatarTask(const boost::shared_ptr<RBX::DataModel>& dm, const std::str
             g_avatarBusy.store(false);
             return;
         }
-        ensureCharacterAttachments(RBX::Humanoid::modelIsCharacter(player->getCharacter()));
+        // Once per character: a second pass would double accessories and scales.
+        static boost::weak_ptr<RBX::Instance> dressed;
+        if (dressed.lock().get() == player->getCharacter()) {
+            g_avatarCharacter.store(player->getCharacter());
+            g_avatarBusy.store(false);
+            return;
+        }
+        dressed = RBX::shared_from(static_cast<RBX::Instance*>(player->getCharacter()));
+        RBX::Humanoid* humanoid = RBX::Humanoid::modelIsCharacter(player->getCharacter());
+        // Before the attachments: a package brings its own.
+        int newLimbs = 0;
+        for (const AvatarEntry& e : entries) {
+            if (e.type != "pkg" || !humanoid || !humanoid->getUseR15()) continue;
+            try {
+                newLimbs = wearPackageLimbs(player->getCharacter(), limbs);
+            } catch (const std::exception& ex) {
+                RBX::StandardOut::singleton()->printf(RBX::MESSAGE_WARNING,
+                    "RBLX2016: package limbs failed: %s", ex.what());
+            }
+            RBX::StandardOut::singleton()->printf(RBX::MESSAGE_INFO,
+                "RBLX2016: package %lld: %d of 14 R15 limbs, the rest stay stock", e.id, newLimbs);
+        }
+        ensureCharacterAttachments(humanoid);
         std::vector<boost::shared_ptr<RBX::Instance>> worn;
         for (const AvatarEntry& e : entries) {
-            if (isAccessoryModel(e.type)) continue;
+            if (isAccessoryModel(e.type) || e.type == "pkg") continue;
             if (e.type == "shirt") {
                 boost::shared_ptr<RBX::Shirt> item = RBX::Creatable<RBX::Instance>::create<RBX::Shirt>();
                 item->setTemplate(RBX::TextureId(avatarUrl(base, e)));
@@ -573,6 +797,13 @@ void applyAvatarTask(const boost::shared_ptr<RBX::DataModel>& dm, const std::str
                     "RBLX2016: avatar item failed: %s", e.what());
             }
         }
+        // Last, so the accessories just worn are scaled with their limbs.
+        try {
+            scaleCharacter(humanoid, scale, newLimbs > 0);
+        } catch (const std::exception& e) {
+            RBX::StandardOut::singleton()->printf(RBX::MESSAGE_WARNING,
+                "RBLX2016: body scaling failed: %s", e.what());
+        }
         g_avatarCharacter.store(player->getCharacter());
         g_avatarBusy.store(false);
         RBX::StandardOut::singleton()->printf(RBX::MESSAGE_INFO,
@@ -583,37 +814,40 @@ void applyAvatarTask(const boost::shared_ptr<RBX::DataModel>& dm, const std::str
 
 // Models load off the main thread, like the engine's own content fetches.
 void startAvatarApplication(const boost::shared_ptr<RBX::DataModel>& dm,
-                            const std::string& spec, const std::string& base) {
+                            const std::string& spec, const std::string& base, bool r15) {
     if (g_avatarBusy.exchange(true)) return;
-    std::thread([dm, spec, base]() {
+    std::thread([dm, spec, base, r15]() {
         std::array<int, 6> body;
-        std::vector<AvatarEntry> entries = parseAvatarSpec(spec, body.data());
+        rblx2016::BodyScale scale;
+        std::vector<AvatarEntry> entries = parseAvatarSpec(spec, body.data(), &scale);
         std::vector<boost::shared_ptr<RBX::Instance>> hats;
         std::vector<boost::shared_ptr<RBX::Instance>> heads;
+        std::vector<boost::shared_ptr<RBX::Instance>> limbs;
         try {
             RBX::ContentProvider* contentProvider =
                 RBX::ServiceProvider::find<RBX::ContentProvider>(dm.get());
             for (const AvatarEntry& e : entries) {
                 const bool head = isHeadModel(e.type);
-                if ((!head && !isAccessoryModel(e.type)) || !contentProvider) continue;
+                const bool package = e.type == "pkg";  // R6: a CharacterMesh model
+                if ((!head && !package && !isAccessoryModel(e.type)) || !contentProvider) continue;
                 std::vector<boost::shared_ptr<RBX::Instance>> loaded;
                 try {
                     contentProvider->blockingLoadInstances(
-                        RBX::ContentId(avatarUrl(base, e)), loaded);
+                        RBX::ContentId(avatarUrl(base, e) + (package && r15 ? "-r15" : "")), loaded);
                 } catch (const std::exception& ex) {
                     RBX::StandardOut::singleton()->printf(RBX::MESSAGE_WARNING,
                         "RBLX2016: %s %lld failed: %s", e.type.c_str(), e.id, ex.what());
                     continue;
                 }
                 for (const boost::shared_ptr<RBX::Instance>& inst : loaded)
-                    if (inst) (head ? heads : hats).push_back(inst);
+                    if (inst) (head ? heads : package && r15 ? limbs : hats).push_back(inst);
             }
         } catch (...) {
             g_avatarBusy.store(false);
             return;
         }
         try {
-            applyAvatarTask(dm, base, entries, body, hats, heads);
+            applyAvatarTask(dm, base, entries, body, scale, hats, heads, limbs);
         } catch (const std::exception& e) {
             RBX::StandardOut::singleton()->printf(RBX::MESSAGE_WARNING,
                 "RBLX2016: avatar apply failed: %s", e.what());
@@ -752,8 +986,11 @@ EMSCRIPTEN_KEEPALIVE void rblx_frame() {
                 ? RBX::Instance::fastDynamicCast<RBX::Network::Player>(
                       avatarPlayers->getLocalPlayerDangerous()) : nullptr;
             RBX::Instance* avatarChar = avatarPlayer ? avatarPlayer->getCharacter() : nullptr;
-            if (avatarChar && avatarChar != g_avatarCharacter.load())
-                startAvatarApplication(g_dataModel, g_avatarSpec, g_assetBase);
+            if (avatarChar && avatarChar != g_avatarCharacter.load()) {
+                RBX::Humanoid* avatarHumanoid = RBX::Humanoid::modelIsCharacter(avatarChar);
+                startAvatarApplication(g_dataModel, g_avatarSpec, g_assetBase,
+                                       avatarHumanoid && avatarHumanoid->getUseR15());
+            }
         }
         if (g_placeLoaded.load() && !g_gameLoaded.load()) {
             if (!g_settleStarted.exchange(true)) {

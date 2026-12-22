@@ -1340,25 +1340,10 @@ void Player::setAppearanceParent(weak_ptr<Player> player, weak_ptr<Instance> ins
 		}
 		else if (dynamic_cast<IEquipable*>(i.get()))
 		{
-			// hats
-			if (!DFFlag::UseR15Character)
+			// hats; accessory welds work on both rigs
+			if (!i->fastDynamicCast<Tool>())
 			{
-				if (!i->fastDynamicCast<Tool>())
-				{
-					i->setParent(character);
-				}
-			} else {
-				if (Humanoid* humanoid = character->findFirstChildOfType<Humanoid>())
-				{
-					if (!humanoid->getUseR15())
-					{
-						if (!i->fastDynamicCast<Tool>())
-						{
-							i->setParent(character);
-						}
-					}
-				}
-
+				i->setParent(character);
 			}
 		}
 	}
@@ -1960,6 +1945,9 @@ void Player::loadCharacter(bool inGame, std::string preferedSpawnName)
 			{
 				model = RBX::Instance::fastSharedDynamicCast<ModelInstance>(copy);
 				pModel = model.get();
+				// The place's character decides the rig, and so the Animate script.
+				if (DFFlag::UseR15Character && pModel)
+					useR15 = pModel->findFirstChildByName("UpperTorso") != NULL;
 			}
 		}
 		doLoadCharacterAppearance = starterPlayerService->getLoadCharacterAppearance();

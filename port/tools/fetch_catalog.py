@@ -7,7 +7,7 @@
 Collects classic Shirts, T-Shirts, Pants, head Hats, classic Faces and classic
 Heads made by armitroner, the ROBLOX account, a list of 2016-era administrators
 and the prolific pre-2016 clothing designers, keeps only items first created in
-2016 or earlier, and writes:
+2016 or earlier, adds the classic R6 packages (character bundles), and writes:
 
     web/catalog/files/<type>/<id>.<png|rbxm|rbxmx>   template / hat model
     web/catalog/thumbs/<id>.png                      catalog thumbnail
@@ -24,9 +24,11 @@ dated and downloaded from Roblox, with the archive PNG as a face fallback.
 import argparse
 import gzip
 import html
+import itertools
 import json
 import os
 import re
+import struct
 import sys
 import time
 import urllib.error
@@ -87,13 +89,22 @@ CATEGORIES = {
     "head": None,           # classic heads come from the archive below
     "shoulder": (11, 23),
     "back": (11, 25),
+    "package": None,        # character bundles, see package_items()
 }
 
 # types stored as engine models (rbxmx/rbxm) rather than a texture
-MODEL_TYPES = {"head", "hat", "hair", "shoulder", "back"}
+MODEL_TYPES = {"head", "hat", "hair", "shoulder", "back", "package"}
 
 # classic clothing asset types -> manifest type
 CLOTHING_ASSET_TYPES = {2: "tshirt", 11: "shirt", 12: "pants"}
+
+# Every package made up to 2016 was given a bundle id in this range when Roblox
+# turned packages into bundles; 84 and 312 are already newer.
+PACKAGE_IDS = range(85, 312)
+# body part asset type -> CharacterMesh.BodyPart
+BODY_PARTS = {27: 1, 29: 2, 28: 3, 30: 4, 31: 5}
+# Classic heads that bundle details no longer list: Headless Horseman.
+PACKAGE_HEADS = {201: 134082579}
 
 # Items are stored as catalog/item/<id> with no extension, so any static host
 # can serve them at the URL the engine asks for.
@@ -483,12 +494,325 @@ def head_items():
             if it["id"] != HEAD_TEST_ITEM]
 
 
+def lz4_block(data):
+    """Decompress one LZ4 block (rbxm chunks); the stdlib has no LZ4."""
+    out, i = bytearray(), 0
+
+    def length(n, i):
+        if n == 15:
+            while True:
+                n += data[i]
+                i += 1
+                if data[i - 1] != 255:
+                    break
+        return n, i
+
+    while i < len(data):
+        token = data[i]
+        n, i = length(token >> 4, i + 1)
+        out += data[i:i + n]
+        i += n
+        if i >= len(data):
+            break
+        offset = data[i] | data[i + 1] << 8
+        n, i = length(token & 15, i + 2)
+        for _ in range(n + 4):
+            out.append(out[-offset])
+    return bytes(out)
+
+
+def model_chunks(blob):
+    """(name, body) of the chunks of a binary model that describe its instances."""
+    if blob[:8] != b"<roblox!":
+        raise ValueError("not a binary model")
+    pos = 32
+    while pos + 16 <= len(blob):
+        name = blob[pos:pos + 4]
+        packed, size = struct.unpack_from("<II", blob, pos + 4)
+        raw = blob[pos + 16:pos + 16 + (packed or size)]
+        pos += 16 + (packed or size)
+        if name in (b"INST", b"PROP", b"PRNT"):
+            yield name, lz4_block(raw) if packed else raw
+
+
+def class_chunk(raw):
+    """Class id, class or property name and payload of an INST/PROP chunk."""
+    cls, n = struct.unpack_from("<II", raw)
+    return cls, raw[8:8 + n].decode(), raw[8 + n:]
+
+
+def column(data, count, width=4):
+    """rbxm stores numbers big-endian with their bytes interleaved."""
+    return [int.from_bytes(data[k:count * width:count], "big") for k in range(count)]
+
+
+def zigzag(v):
+    return (v >> 1) ^ -(v & 1)
+
+
+def referents(data, count):
+    return list(itertools.accumulate(map(zigzag, column(data, count))))
+
+
+def strings(data, count):
+    values, pos = [], 0
+    for _ in range(count):
+        n = struct.unpack_from("<I", data, pos)[0]
+        values.append(data[pos + 4:pos + 4 + n])
+        pos += 4 + n
+    return values
+
+
+def vector3s(data, count):
+    def floats(values):  # the sign bit is stored last
+        return [struct.unpack(">f", ((v >> 1 | v << 31) & 0xFFFFFFFF).to_bytes(4, "big"))[0]
+                for v in values]
+    return list(zip(*(floats(column(data[i * 4 * count:], count)) for i in range(3))))
+
+
+def cframes(data, count):
+    """(x, y, z, R00..R22) each; axis-aligned rotations are stored as one byte."""
+    def axis(n):
+        return [(-1.0 if n >= 3 else 1.0) if i == n % 3 else 0.0 for i in range(3)]
+    rotations, pos = [], 0
+    for _ in range(count):
+        code, pos = data[pos], pos + 1
+        if code:
+            x, y = axis((code - 1) // 6), axis((code - 1) % 6)
+            z = [x[1] * y[2] - x[2] * y[1], x[2] * y[0] - x[0] * y[2], x[0] * y[1] - x[1] * y[0]]
+            rotations.append([c[row] for row in range(3) for c in (x, y, z)])
+        else:
+            rotations.append(list(struct.unpack_from("<9f", data, pos)))
+            pos += 36
+    return [(*p, *r) for p, r in zip(vector3s(data[pos:], count), rotations)]
+
+
+def character_meshes(blob):
+    """CharacterMesh properties of a binary body-part model.
+
+    Roblox re-saved these with 64-bit ids (type 0x1b). The 2016 reader skips
+    that type and sees 0, which is why the models cannot be used directly.
+    """
+    fields = ("BodyPart", "MeshId", "BaseTextureId", "OverlayTextureId")
+    counts, props = {}, {}
+    for name, raw in model_chunks(blob):
+        if name == b"PRNT":
+            continue
+        cls, label, rest = class_chunk(raw)
+        if name == b"INST":
+            if label == "CharacterMesh":
+                counts[cls] = struct.unpack_from("<I", rest, 1)[0]
+        elif cls in counts and label in fields:
+            count, kind, rest = counts[cls], rest[0], rest[1:]
+            width = {0x03: 4, 0x12: 4, 0x1b: 8}[kind]  # int32, enum, int64
+            values = column(rest, count, width)
+            if kind != 0x12:
+                values = [zigzag(v) for v in values]
+            props.setdefault(cls, {})[label] = values
+    return [{f: props[cls].get(f, [0] * n)[k] for f in fields}
+            for cls, n in counts.items() if cls in props for k in range(n)]
+
+
+# A body part model holds the same R15 limb several times; the first wins.
+R15_FOLDERS = (b"R15", b"R15Fixed", b"R15ArtistIntent")
+
+
+def url_asset_id(url):
+    m = re.search(rb"(?:[?&]id=|rbxassetid://)\s*(\d+)", url or b"")
+    return m.group(1).decode() if m else ""  # a string: new ids exceed 2^32
+
+
+def r15_parts(blob):
+    """The R15 MeshParts of a body-part model, as Part + SpecialMesh data."""
+    objects, classes = {}, {}
+    decoders = {0x01: strings, 0x0e: vector3s, 0x10: cframes}
+    for name, raw in model_chunks(blob):
+        if name == b"PRNT":
+            count = struct.unpack_from("<I", raw, 1)[0]
+            for child, parent in zip(referents(raw[5:], count), referents(raw[5 + 4 * count:], count)):
+                if child in objects:
+                    objects[child]["parent"] = parent
+            continue
+        cls, label, rest = class_chunk(raw)
+        if name == b"INST":
+            if label in ("Folder", "MeshPart", "Attachment"):
+                count = struct.unpack_from("<I", rest, 1)[0]
+                classes[cls] = [objects.setdefault(ref, {"class": label})
+                                for ref in referents(rest[5:], count)]
+        elif cls in classes and rest[0] in decoders:
+            for obj, value in zip(classes[cls], decoders[rest[0]](rest[1:], len(classes[cls]))):
+                obj[label] = value
+
+    for folder in R15_FOLDERS:
+        folders = {ref for ref, o in objects.items()
+                   if o["class"] == "Folder" and o.get("Name") == folder}
+        meshes = [(ref, o) for ref, o in objects.items()
+                  if o["class"] == "MeshPart" and o.get("parent") in folders]
+        if meshes:
+            break
+    else:
+        return []
+
+    parts = []
+    for ref, o in meshes:
+        mesh = url_asset_id(o.get("MeshId") or o.get("MeshID"))
+        if not mesh:
+            continue
+        size = o["size"]
+        parts.append({
+            "name": o["Name"].decode(), "mesh": mesh,
+            "texture": url_asset_id(o.get("TextureID")), "size": size,
+            "scale": tuple(s / i if i else 1.0 for s, i in zip(size, o.get("InitialSize", size))),
+            "attachments": [(a["Name"].decode(), a["CFrame"]) for a in objects.values()
+                            if a["class"] == "Attachment" and a.get("parent") == ref],
+        })
+    return parts
+
+
+def r15_model(parts):
+    """R15 limbs as an XML model the 2016 reader accepts; main.cpp swaps them in."""
+    def vector(name, v):
+        return f'<Vector3 name="{name}"><X>{v[0]:.9g}</X><Y>{v[1]:.9g}</Y><Z>{v[2]:.9g}</Z></Vector3>'
+
+    def content(name, asset):
+        value = f"<url>rbxassetid://{asset}</url>" if asset else "<null></null>"
+        return f'<Content name="{name}">{value}</Content>'
+
+    def item(cls, ref, name, props, children=""):
+        return (f'<Item class="{cls}" referent="{ref}"><Properties>'
+                f'<string name="Name">{html.escape(name)}</string>{props}</Properties>{children}</Item>')
+
+    tags = ("X", "Y", "Z", "R00", "R01", "R02", "R10", "R11", "R12", "R20", "R21", "R22")
+    items = []
+    for n, p in enumerate(parts):
+        children = item("SpecialMesh", f"M{n}", "Mesh",
+                        '<token name="MeshType">5</token>' + content("MeshId", p["mesh"])
+                        + content("TextureId", p["texture"]) + vector("Scale", p["scale"]))
+        for k, (name, frame) in enumerate(p["attachments"]):
+            values = "".join(f"<{t}>{v:.9g}</{t}>" for t, v in zip(tags, frame))
+            children += item("Attachment", f"A{n}_{k}", name,
+                             f'<CoordinateFrame name="CFrame">{values}</CoordinateFrame>')
+        items.append(item("Part", f"P{n}", p["name"],
+                          '<token name="formFactorRaw">3</token>' + vector("size", p["size"]), children))
+    return f'<roblox version="4">{"".join(items)}</roblox>'.encode()
+
+
+def package_model(meshes):
+    """The body parts as an XML model with the 32-bit ids the engine reads."""
+    items = "".join(
+        f'<Item class="CharacterMesh" referent="RBX{n}"><Properties>'
+        f'<token name="BodyPart">{m["BodyPart"]}</token>'
+        + "".join(f'<int name="{key}">{m[key]}</int>'
+                  for key in ("BaseTextureId", "MeshId", "OverlayTextureId"))
+        + '<string name="Name">CharacterMesh</string></Properties></Item>'
+        for n, m in enumerate(meshes))
+    return f'<roblox version="4">{items}</roblox>'.encode()
+
+
+def asset_item(aid, kind):
+    details = cached_json(f"https://economy.roblox.com/v2/assets/{aid}/details", f"asset-{aid}")
+    return {"id": aid, "type": kind, "name": details.get("Name") or "",
+            "creator": (details.get("Creator") or {}).get("Name") or "Roblox",
+            "created": (details.get("Created") or "")[:10]}
+
+
+def asset_head(aid):
+    """First bytes of an asset, b"" if unavailable; checked, never kept."""
+    try:
+        path = os.path.join(ASSET_CACHE, aid)
+        if os.path.isfile(path):
+            with open(path, "rb") as f:
+                return f.read(16)
+        return fetch(f"https://assetdelivery.roblox.com/v1/asset?id={aid}")[:16]
+    except Exception:
+        return b""
+
+
+def package_items(ids=PACKAGE_IDS):
+    """Classic packages plus the hats, hair and clothes that came with them."""
+    ids, bundles = list(ids), []
+    for i in range(0, len(ids), 100):
+        chunk = ids[i:i + 100]
+        bundles += cached_json("https://catalog.roblox.com/v1/bundles/details?bundleIds="
+                               + ",".join(map(str, chunk)), f"bundles-{chunk[0]}-{chunk[-1]}")
+
+    def body(bundle):
+        meshes, limbs = [], []
+        for part in bundle["items"]:
+            if part.get("assetType") not in BODY_PARTS:
+                continue
+            try:
+                blob = fetch(f"https://assetdelivery.roblox.com/v1/asset?id={part['id']}")
+                meshes += character_meshes(blob)
+                limbs += r15_parts(blob)
+            except Exception as e:
+                print(f"  package {bundle['id']} part {part['id']} failed: {e}", file=sys.stderr)
+        return meshes, limbs
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        bodies = list(pool.map(body, bundles))
+    refs = {str(m[key]) for meshes, _ in bodies for m in meshes
+            for key in ("MeshId", "BaseTextureId", "OverlayTextureId") if m[key]}
+    refs |= {p[key] for _, limbs in bodies for p in limbs for key in ("mesh", "texture") if p[key]}
+    # Only checked, never kept: /asset fetches and caches them when worn.
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        heads = dict(zip(refs, pool.map(asset_head, refs)))
+    missing = {ref for ref, head in heads.items() if not head}
+    print(f"  package meshes/textures: {len(refs)}, unavailable: {sorted(missing)}")
+
+    wearable = {**ACCESSORY_TYPES, **CLOTHING_ASSET_TYPES}
+    items = []
+    r15 = {"full": 0, "partial": 0, "none": 0}
+    for bundle, (meshes, parts) in zip(bundles, bodies):
+        bid = bundle["id"]
+        meshes = [m for m in meshes if m["MeshId"] and str(m["MeshId"]) not in missing]
+        for m in meshes:
+            for key in ("BaseTextureId", "OverlayTextureId"):
+                if str(m[key]) in missing:
+                    m[key] = 0
+        limbs = [p["id"] for p in bundle["items"] if p.get("assetType") in BODY_PARTS]
+        extras = [(p["id"], wearable[p["assetType"]]) for p in bundle["items"]
+                  if p.get("assetType") in wearable]
+        if bid in PACKAGE_HEADS:
+            extras.append((PACKAGE_HEADS[bid], "head"))
+        if limbs and not meshes:
+            print(f"  package {bid} {bundle['name']}: no readable body, skipped", file=sys.stderr)
+            continue
+        extras = [it for it in (asset_item(*e) for e in extras) if it["created"] <= CUTOFF]
+        created = asset_item(limbs[0], "")["created"] if limbs else extras[0]["created"]
+        if created > CUTOFF:
+            continue
+        path = os.path.join(OUT, ITEM_DIR, str(bid))
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "wb") as f:
+            f.write(package_model(meshes))
+        # The 2016 mesh reader stops at 2.00; a limb it cannot read stays stock.
+        usable = {p["name"]: {**p, "texture": "" if p["texture"] in missing else p["texture"]}
+                  for p in parts if heads[p["mesh"]].startswith((b"version 1.", b"version 2.00"))}
+        if usable:
+            with open(path + "-r15", "wb") as f:
+                f.write(r15_model(usable.values()))
+        if limbs:
+            r15["full" if len(usable) == 14 else "partial" if usable else "none"] += 1
+        items.append({"id": bid, "type": "package", "name": bundle["name"].strip(),
+                      "creator": "Roblox", "created": created,
+                      "wears": [it["id"] for it in extras]})
+        items += extras
+    print(f"  packages: {sum(it['type'] == 'package' for it in items)}, R15 bodies: {r15}")
+    return items
+
+
 def thumbnails(items):
     """Batch the 150x150 catalog thumbnails; they are public CDN URLs."""
-    ids = [it["id"] for it in items]
+    packages = [it["id"] for it in items if it["type"] == "package"]
+    thumbnail_batch(packages, "bundles/thumbnails?bundleIds=")
+    thumbnail_batch([it["id"] for it in items if it["type"] != "package"], "assets?assetIds=")
+
+
+def thumbnail_batch(ids, endpoint):
     for i in range(0, len(ids), 50):
         chunk = ids[i:i + 50]
-        data = get_json("https://thumbnails.roblox.com/v1/assets?assetIds="
+        data = get_json("https://thumbnails.roblox.com/v1/" + endpoint
                         + ",".join(map(str, chunk))
                         + "&size=150x150&format=Png&isCircular=false").get("data", [])
         by_id = {d.get("targetId"): d.get("imageUrl") for d in data}
@@ -504,21 +828,32 @@ def thumbnails(items):
 
 ASSET_REF = re.compile(
     rb"(?:roblox\.com/asset(?:/[^\s<\"]*?)?[?&]id=|rbxassetid://)(\d{1,20})")
+PACKAGE_REF = re.compile(rb'<int name="(?:Mesh|BaseTexture|OverlayTexture)Id">([1-9]\d*)<')
 
 
 def hat_assets(items):
     """Mesh/texture assets the hat and head models point at, so they work offline."""
+    return model_refs(items, MODEL_TYPES - {"package"}, ASSET_REF)
+
+
+def model_refs(items, types, pattern):
     ids = set()
     for it in items:
-        if it["type"] not in MODEL_TYPES:
+        if it["type"] not in types:
             continue
         try:
             with open(os.path.join(OUT, it["file"]), "rb") as f:
                 blob = f.read()
         except OSError:
             continue
-        ids.update(m.decode() for m in ASSET_REF.findall(blob))
+        ids.update(m.decode() for m in pattern.findall(blob))
     return sorted(ids)
+
+
+def package_refs(items):
+    """Meshes/textures of package bodies, R6 and R15: fetched when worn, not packed."""
+    r15 = [{**it, "file": it["file"] + "-r15"} for it in items if it["type"] == "package"]
+    return set(model_refs(items, {"package"}, PACKAGE_REF)) | set(model_refs(r15, {"package"}, ASSET_REF))
 
 
 def prefetch_assets(ids):
@@ -558,7 +893,7 @@ def main():
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--cookie", help=".ROBLOSECURITY value (or ROBLOX_COOKIE env)")
     ap.add_argument("--out", default=OUT, help=f"output folder (default: {OUT})")
-    ap.add_argument("--types", default="shirt,tshirt,pants,hat,hair,shoulder,back,face,head")
+    ap.add_argument("--types", default="shirt,tshirt,pants,hat,hair,shoulder,back,face,head,package")
     ap.add_argument("--limit", type=int, default=0, help="debug: stop after N items per type")
     args = ap.parse_args()
 
@@ -591,6 +926,9 @@ def main():
     if "head" in types:
         print("classic heads:")
         items += head_items()
+    if "package" in types:
+        print("classic packages:")
+        items += package_items()
 
     # one entry per id; a face and a clothing item can never share an id
     seen = {}
@@ -653,12 +991,23 @@ def main():
             print(f"[{n}/{total}] {it['type']:6} {it['id']:>12} {it['created']} {it['name'][:40]}")
             manifest.append({**it, "file": rel, "thumb": f"thumbs/{it['id']}.png"})
 
+    # A partial run (--types/--limit) must not drop the rest of the catalog.
+    try:
+        with open(os.path.join(OUT, "manifest.json"), encoding="utf-8") as f:
+            previous = json.load(f)["items"]
+    except (OSError, ValueError, KeyError):
+        previous = []
+    have = {it["id"] for it in manifest}
+    manifest += [it for it in previous if it["id"] not in have and it["type"] not in types]
+    manifest.sort(key=lambda i: (i["type"], i["created"], i["name"]))
+    have = {it["id"] for it in manifest}
+
     # Hand-made items (web/catalog/local-items.json) survive a rescrape.
     local = os.path.join(OUT, "local-items.json")
     if os.path.isfile(local):
         with open(local, encoding="utf-8") as f:
             for entry in json.load(f).get("items", []):
-                if entry.get("file") and os.path.isfile(os.path.join(OUT, entry["file"])):
+                if entry["id"] not in have and entry.get("file") and os.path.isfile(os.path.join(OUT, entry["file"])):
                     manifest.append(entry)
 
     # Manifest first: a thumbnail hiccup must not cost us the catalog.

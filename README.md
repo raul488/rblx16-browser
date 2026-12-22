@@ -55,7 +55,7 @@ Worker and point `web/asset-proxy.json` at it (`{"base": "https://<worker>"}`).
 
 - The 2016 engine and Lua core GUI themselves: topbar, settings, chat,
   backpack, health, loading screen, Leave/Resume.
-- Real physics, joints, R6 animations, tools and HopperBins. Physics steps at a
+- Real physics, joints, R6 and R15 animations, tools and HopperBins. Physics steps at a
   fixed 60 Hz right before each frame is drawn, so the character and the camera
   that follows it move together.
 - Places from `web/places/` are listed automatically; drop in a file and press
@@ -63,10 +63,15 @@ Worker and point `web/asset-proxy.json` at it (`{"base": "https://<worker>"}`).
 - An avatar catalog with 2008–2016 classic clothing (shirts, t-shirts, pants)
   from Roblox, armitroner and the era's designers — VendettaTheGreat, Plad,
   Keletho, GPR3, 1UK, Shaddic, ibloxu20 — plus hats, hair, shoulder and back
-  accessories, classic heads and faces, and 38 body colours taken from the
+  accessories, classic heads and faces, over 200 classic R6 packages (Korblox
+  Deathspeaker, Headless Horseman, Robloxian 2.0, …) with the hats, hair and
+  clothes they came with (no gear), and 38 body colours taken from the
   2016 engine's BrickColor table. Worn items persist in the browser and are
   applied to your character. Item meshes and textures come
   from Roblox (see [Hosting](#hosting)).
+- R6 (default) or R15 avatars, chosen in the catalog sidebar. R15 has the
+  height, width, head, proportions and body type sliders; packages use their
+  R15 bodies where Roblox has them, dressed in your clothing.
 - Custom clothing by id: the catalog's sidebar takes any shirt, pants or
   t-shirt asset id (or a pasted catalog link), old or new, and wears it until
   you reload the page. A t-shirt graphic only shows on the front of the torso.
@@ -81,6 +86,7 @@ Worker and point `web/asset-proxy.json` at it (`{"base": "https://<worker>"}`).
 ## Known limitations
 
 - No networking: Players and Player are local, no multiplayer, no server.
+- Some old places expect R6 and misbehave with an R15 avatar.
 - Some places ship scripts that were written for newer Roblox or depend on
   Studio-only modules; those games load but their own logic can fail. The tab
   stays responsive.

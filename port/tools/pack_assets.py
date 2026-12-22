@@ -27,36 +27,16 @@ CATALOG = os.path.join(ROOT, "web", "catalog")
 PLACES = os.path.join(ROOT, "web", "places")
 OUT = os.path.join(ROOT, "web", "assets")
 CACHE = os.path.join(ROOT, "web", "asset-cache")
-MODEL_TYPES = {"hat", "hair", "shoulder", "back"}
 
 ASSET_REF = re.compile(rb"(?:roblox\.com/asset/[^\s<\"']*?[?&]id=|rbxassetid://)(\d{1,20})")
 
 
-def catalog_ids():
+def catalog_items():
     path = os.path.join(CATALOG, "manifest.json")
     if not os.path.isfile(path):
-        return set()
+        return []
     with open(path, encoding="utf-8") as f:
-        items = json.load(f).get("items", [])
-    ids = set()
-    for item in items:
-        if item.get("type") == "package":
-            for part in item.get("parts", []):
-                for key in ("mesh", "texture", "overlay"):
-                    if part.get(key):
-                        ids.add(str(part[key]))
-            for extra in item.get("extras", []):
-                if extra.get("type") == "packhead":
-                    ids.add(str(extra["id"]))
-            continue
-        if item.get("type") not in MODEL_TYPES:
-            continue
-        try:
-            with open(os.path.join(CATALOG, item["file"]), "rb") as f:
-                ids.update(m.decode() for m in ASSET_REF.findall(f.read()))
-        except OSError:
-            pass
-    return ids
+        return json.load(f).get("items", [])
 
 
 def cached_ids():
@@ -92,7 +72,10 @@ def main():
     # Everything the places and catalog reference, plus anything already cached
     # from a local session: place scripts build some asset ids at runtime, so a
     # text scan alone misses them.
-    ids = sorted(catalog_ids() | place_ids() | cached_ids())
+    # Package bodies stay out: /asset downloads and caches them when worn.
+    items = catalog_items()
+    packages = fc.package_refs(items)
+    ids = sorted(set(fc.hat_assets(items)) | place_ids() | (cached_ids() - packages))
     print(f"{len(ids)} asset ids referenced by the catalog, places and cache")
 
     os.makedirs(CACHE, exist_ok=True)
