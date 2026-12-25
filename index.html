@@ -197,6 +197,17 @@ details.panel .body{ padding:2px 14px 13px; border-top:1px solid #dde5ee; }
 #catalog .custom select, #catalog .custom input{ margin:0; width:100%; box-sizing:border-box; font-size:12px; padding:3px 4px; font-family:inherit; }
 #catalog .custom p{ margin:0; font-size:11px; color:#4c5c6d; }
 #catalog .colours{ margin:4px 12px 0; }
+#catalog .rig{ margin:4px 12px 0; font-size:12px; color:#3c4c5c; }
+#catalog .rig [role="radiogroup"]{ display:flex; flex-wrap:wrap; gap:4px 14px; }
+#catalog .rig [role="radiogroup"] label{ display:flex; align-items:center; gap:4px; cursor:pointer; }
+#catalog .rig input{ margin:0; accent-color:var(--accent); }
+#catalog .rig p{ margin:3px 0 0; font-size:11px; color:#4c5c6d; }
+#catalog .rig fieldset{ margin:8px 0 0; padding:0; border:0; min-width:0; }
+#catalog .rig fieldset:disabled{ opacity:.5; }
+#catalog .rig fieldset label{ display:flex; justify-content:space-between; gap:6px; margin-top:6px; }
+#catalog .rig input[type="range"]{ display:block; width:100%; }
+#catalog .rig input:focus-visible{ outline:2px solid var(--accent); outline-offset:1px; }
+#catalog .rig .btn{ margin-top:6px; }
 #catalog .parts{ display:grid; grid-template-columns:repeat(auto-fit,minmax(72px,1fr)); gap:4px; }
 #catalog .partBtn{ display:flex; align-items:center; gap:5px; min-width:0; padding:3px 5px;
                    font:inherit; font-size:12px; color:#3c4c5c; text-align:left; background:#eef2f6;
@@ -289,7 +300,7 @@ details.panel .body{ padding:2px 14px 13px; border-top:1px solid #dde5ee; }
   #catSearch{ width:120px; }
   #catalog .side{ width:132px; }
   #catalog .side select{ width:110px; }
-  #catalog .colours{ margin:4px 10px 0; }
+  #catalog .colours, #catalog .rig{ margin:4px 10px 0; }
   #catalog .grid{ grid-template-columns:repeat(auto-fill,minmax(104px,1fr)); gap:8px; }
   #catalog .tile .nm{ font-size:12px; min-height:0; }
   #catDetail .sheet{ flex-direction:column; align-items:center; }
@@ -420,6 +431,28 @@ details.panel .body{ padding:2px 14px 13px; border-top:1px solid #dde5ee; }
       <select id="catCreator"><option value="">All creators</option></select>
       <h2>Body colours</h2>
       <div class="colours" id="catColours"></div>
+      <h2 id="catRigHead">Avatar type</h2>
+      <div class="rig">
+        <div role="radiogroup" aria-labelledby="catRigHead">
+          <label><input type="radio" name="rig" value="R6"> R6</label>
+          <label><input type="radio" name="rig" value="R15" aria-describedby="catRigNote"> R15</label>
+        </div>
+        <p id="catRigNote">Some old places expect R6.</p>
+        <fieldset id="catScales" aria-label="R15 body scale">
+          <label for="scale-height">Height <output for="scale-height">100%</output></label>
+          <input type="range" id="scale-height" data-scale="height" min="90" max="105" step="1" value="100">
+          <label for="scale-width">Width <output for="scale-width">100%</output></label>
+          <input type="range" id="scale-width" data-scale="width" min="70" max="100" step="1" value="100">
+          <label for="scale-head">Head <output for="scale-head">100%</output></label>
+          <input type="range" id="scale-head" data-scale="head" min="95" max="100" step="1" value="100">
+          <label for="scale-proportion">Proportions <output for="scale-proportion">0%</output></label>
+          <input type="range" id="scale-proportion" data-scale="proportion" min="0" max="100" step="1" value="0" aria-describedby="catScaleHint">
+          <label for="scale-bodyType">Body type <output for="scale-bodyType">0%</output></label>
+          <input type="range" id="scale-bodyType" data-scale="bodyType" min="0" max="100" step="1" value="0">
+          <p id="catScaleHint">Proportions does nothing while Body type is 0%.</p>
+          <button type="button" class="btn" id="catScaleReset">Reset sliders</button>
+        </fieldset>
+      </div>
       <h2>Custom clothing</h2>
       <form class="custom" id="catCustom">
         <select id="catCustomType"><option value="shirt">Shirt</option><option value="pants">Pants</option><option value="tshirt">T-Shirt</option></select>

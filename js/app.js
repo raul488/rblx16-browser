@@ -976,6 +976,7 @@
   const AVATAR_KEY = "rblx2016.avatar";
   const CATEGORIES = [
     { id: "", label: "All Categories" },
+    { id: "package", label: "Packages" },
     { id: "hat", label: "Hats" },
     { id: "hair", label: "Hair" },
     { id: "shoulder", label: "Shoulder" },
@@ -991,6 +992,11 @@
   const PAGE_SIZE = 120;   // roughly 20 desktop rows; keeps the DOM small
   const BODY_SLOTS = ["Head", "Left arm", "Right arm", "Torso", "Left leg", "Right leg"];
   const SLOT_SHORT = ["Head", "L arm", "R arm", "Torso", "L leg", "R leg"];
+  // R15 body sliders in the order the engine reads them, in percent: min, max, default.
+  const SCALES = {
+    height: [90, 105, 100], width: [70, 100, 100], head: [95, 100, 100],
+    proportion: [0, 100, 0], bodyType: [0, 100, 0],
+  };
   let bodyPart = 0;
   const BRICK_COLORS = [
     { n: 24, hex: "#f5cd30", name: "Bright yellow" },
@@ -1068,9 +1074,17 @@
       tshirt: Number(saved.tshirt) || 0,
       face: Number(saved.face) || 0,
       head: Number(saved.head) || 0,
+      package: Number(saved.package) || 0,
       accessories: accessories.map(Number).filter(Boolean),
       body,
+      rig: saved.rig === "R15" ? "R15" : "R6",
+      scales: loadScales(saved.scales || {}),
     };
+  }
+
+  function loadScales(saved) {
+    return Object.fromEntries(Object.entries(SCALES).map(([key, [min, max, def]]) =>
+      [key, Number.isFinite(saved[key]) ? Math.min(max, Math.max(min, Math.round(saved[key]))) : def]));
   }
 
   function saveAvatar() {
@@ -1083,14 +1097,32 @@
     return avatar[item.type] === item.id;
   }
 
-  function wear(item) {
-    if (ACCESSORY_TYPES.includes(item.type)) {
+  // A package is a body plus the ordinary items it came with; those can be taken
+  // off one by one afterwards.
+  function togglePackageItems(id, on) {
+    const pack = itemById(id);
+    for (const extra of ((pack && pack.wears) || []).map(itemById)) {
+      if (extra && isWorn(extra) !== on) toggleItem(extra);
+    }
+  }
+
+  function toggleItem(item) {
+    if (item.type === "package") {
+      const on = !isWorn(item);
+      togglePackageItems(avatar.package, false);
+      avatar.package = on ? item.id : 0;
+      if (on) togglePackageItems(item.id, true);
+    } else if (ACCESSORY_TYPES.includes(item.type)) {
       avatar.accessories = isWorn(item)
         ? avatar.accessories.filter((id) => id !== item.id)
         : avatar.accessories.concat(item.id);
     } else {
       avatar[item.type] = isWorn(item) ? 0 : item.id;
     }
+  }
+
+  function wear(item) {
+    toggleItem(item);
     saveAvatar();
     markWornTiles();
     if (detailItem) renderDetail();
@@ -1107,12 +1139,15 @@
   // `images` maps a custom kind to its resolved template image id.
   function avatarSpec(images = {}) {
     const parts = [];
+    if (avatar.package) parts.push("pkg:" + avatar.package);  // the engine picks the R6 or R15 body
     for (const kind of ["head", "shirt", "pants", "tshirt", "face"]) {
       if (customClothing[kind]) parts.push("c" + kind + ":" + (images[kind] || customClothing[kind]));
       else if (avatar[kind]) parts.push(kind + ":" + avatar[kind]);
     }
     for (const id of avatar.accessories) parts.push("acc:" + id);
     parts.push("body:" + avatar.body.join(","));
+    if (avatar.rig === "R15")
+      parts.push("rig:R15", "scale:" + Object.keys(SCALES).map((key) => avatar.scales[key] / 100).join(","));
     return parts.join(";");
   }
 
@@ -1178,12 +1213,12 @@
   function itemImage(item) {
     if (item.thumb) return "catalog/" + item.thumb;
     if (item.file) return "catalog/" + item.file;
-    return "";  // packages mined from places have no catalog thumbnail
+    return "";
   }
 
   function renderWorn() {
     const worn = [];
-    for (const kind of ["head", "shirt", "pants", "tshirt", "face"]) {
+    for (const kind of ["package", "head", "shirt", "pants", "tshirt", "face"]) {
       if (customClothing[kind]) {
         worn.push({ name: CUSTOM_KINDS[kind] + " #" + customClothing[kind] + " (temporary)",
                     drop: () => setCustomClothing(kind, 0) });
@@ -1360,7 +1395,6 @@
       const response = await fetch("catalog/manifest.json", { cache: "no-store" });
       if (!response.ok) throw new Error("HTTP " + response.status);
       const manifest = await response.json();
-      // Packages carry body parts in the manifest instead of a single item file.
       catalogItems = (manifest.items || []).filter((it) => it && it.id && it.file);
     } catch (_) {
       catalogItems = [];
@@ -1432,6 +1466,28 @@
     box.querySelectorAll(".swatch").forEach((swatch) => {
       swatch.setAttribute("aria-pressed", swatch.dataset.n === current ? "true" : "false");
     });
+  }
+
+  function buildRigControls() {
+    const radios = catalogPage.querySelectorAll('input[name="rig"]');
+    const sliders = catalogPage.querySelectorAll("input[data-scale]");
+    const show = () => {
+      for (const radio of radios) radio.checked = radio.value === avatar.rig;
+      $("catScales").disabled = avatar.rig !== "R15";
+      for (const slider of sliders) {
+        slider.value = avatar.scales[slider.dataset.scale];
+        slider.labels[0].querySelector("output").textContent = slider.value + "%";
+        slider.setAttribute("aria-valuetext", slider.value + "%");
+      }
+    };
+    const change = () => { saveAvatar(); show(); };
+    for (const radio of radios) radio.addEventListener("change", () => { avatar.rig = radio.value; change(); });
+    for (const slider of sliders) slider.addEventListener("input", () => {
+      avatar.scales[slider.dataset.scale] = Number(slider.value);
+      change();
+    });
+    $("catScaleReset").addEventListener("click", () => { avatar.scales = loadScales({}); change(); });
+    show();
   }
 
   function openCatalog() {
@@ -1517,6 +1573,7 @@
       else if (catalogPage.classList.contains("open")) closeCatalog();
     });
     buildColourPickers();
+    buildRigControls();
     $("catCustom").addEventListener("submit", (event) => {
       event.preventDefault();
       const input = $("catCustomId");
